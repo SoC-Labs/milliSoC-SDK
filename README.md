@@ -9,7 +9,9 @@ The kit builds a **single flash image** that contains both core images (plus,
 optionally, a Vela-compiled NPU model). A small boot loader in the SoC boot ROM
 reads that image from QSPI flash, copies each core's code into its own tightly-coupled memory and starts both cores. Applications are ordinary C programs: one `main()` per core, `printf()` redirected to a UART, and a `PASS`/`FAIL` line per check. There is no host-side test framework, simulator or CI — a "test" is an app that runs on the board and prints its result over UART.
 
-The toolchain is **Arm DS-6** (`armclang`, `armlink`, `fromelf`). The Makefile targets `arm-none-eabi`; other toolchains (such as GCC) are not yet supported.
+The working toolchain is **Arm DS-6** (`armclang`, `armlink`, `fromelf`);
+the SDK Makefile hard-selects this toolchain. The remaining Makefile branches
+for older or alternate toolchains are not supported build paths.
 
 ## Hardware at a glance
 
@@ -71,8 +73,11 @@ Notes:
 | `0x4403_2000` | Ethos-U85 control, queue and PMU registers |
 | `0x6000_0000`–`0xFFFF_FFFF` | QSPI XiP / AHB flash window (QSPI maps to `0x6000`, rest is reserved for future use) |
 
-The authoritative table is `libs/Device/R5/Include/sys_memory_map.h` together
-with the M85 view in `libs/Device/M85/exectb_mcu/Include/sys_memory_map.h`.
+The memory addresses and source-derived capacities are defined by
+`libs/Device/R5/Include/sys_memory_map.h` and
+`libs/Device/M85/exectb_mcu/Include/sys_memory_map.h`. The headers now expose
+explicit ATCM/BTCM sizes and shared-SRAM capacity. Shared-SRAM size and alias
+behavior should still be confirmed against the programmed target bitstream.
 
 ## Repository layout
 
@@ -148,12 +153,18 @@ when the M85 sends the end-of-simulation byte (`0x04`). It returns non-zero if
 that marker never arrives or any line contains `FAIL`. Logs are written to
 `build/<app>/uart_M85.log`, `uart_R5.log` and `flash.log`.
 
-To run every app in sequence and get a summary table:
+To run the standard automated hardware app set in sequence and get a summary
+table:
 
 ```sh
 bash tools/run_fpga_regression.sh
 bash tools/run_fpga_regression.sh --list
 ```
+
+The script does not include `cold_boot`, `warm_boot`, or `core_extensions` in
+its default set. Those apps require separate board procedures or a dedicated
+run. `reset_control` is also excluded unless
+`--include-reset-control` is explicitly passed.
 
 ## How an image boots
 
@@ -231,11 +242,13 @@ stay below `MODEL_FLASH_BASE` (`0x008000`) if you want to append a model to it.
 | --- | ----------------- |
 | `hello` | Smallest smoke test: UART banners, M85 ETM/ITM trace setup and an R5 ETM APB probe from the M85. |
 | `cold_boot` | R5/M85 build IDs, initialized image payloads and local TCM checks, plus a bounded MHU startup/result handshake. Shared-SRAM peer checks are omitted pending bitstream/range qualification. Requires a manual board power-cycle; not part of the automated regression. |
+| `warm_boot` | Two boot generations from one image, coordinated over MHU; the R5 requests one software system reset and both cores check their reloaded image and the recorded reset cause. Run in isolation with both UART captures open. |
 | `sram_tests` | Shared SRAM stress test on the M85: word, halfword and byte patterns, address-in-address, byte lanes and alignment boundaries (4 KiB window at the SRAM base). The R5 side stays idle because the M85 owns that SRAM during the run. |
 | `mhu_tests` | Both MHU-320AE instances: 4 doorbell and 4 fast channels each, polled transport and interrupt delivery, M85↔R5 in both directions. |
 | `timer_tests` | CMSDK `TIMER0`, `TIMER1` and `DUALTIMER` on each core, timed with the core cycle counters. |
-| `fpu_tests` | Cortex-M85 single-precision FPU: CP10/CP11 enable plus arithmetic, conversion and comparison checks. |
-| `debug_access` | CoreSight debug APBIC reachable from each core's system bus: component ID probes from both the M85 and the R5. |
+| `core_extensions` | M85 integer-MVE instruction smoke; FPU is not present in the M85 or R5 configuration. |
+| `debug_access` | FW-DEBUG-001: M85/R5 APBIC ID probes, an M85 shared-SRAM signature for external DAP AP1 reads, and an M85 ITM trace window. External DAP access and physical trace capture still require board-side evidence. |
+| `dma_tests` | FW-DMA-001: R5 channels 0–1 and M85 channels 2–3; aligned local-memory transfers across cache-line and burst boundaries, completion/error IRQs, status checks, and destination readback. Invalid-address and abort cases are excluded until a safe board recovery path is documented. |
 | `bus_access` | Placeholder: prints a banner only. |
 | `u85_tests` | Scratchpad for direct Ethos-U85 register pokes (ID, PMU, queue base/size, `BASEP_ARRAY` with hard-coded addresses). |
 | `u85_control` | Ethos-U85 control path: ID and soft reset, memory attributes, regions, `BASEP_ARRAY`, a hand-built DMA command stream and repeated launches. |
@@ -253,6 +266,13 @@ has opened. `make run_hw` uses the debugger's reset flow and is not a substitute
 for this physical cold power-cycle. Use the bootloader UART output to verify
 R5-first preload and M85 release; the M85 app banner may precede the R5 app
 banner because the bootloader releases M85 before branching to the R5 app.
+
+For the `warm_boot` reset test, start from a board-profile-approved reset whose
+cause is not `SW_SYSTEM`, then run `make run_hw TESTNAME=warm_boot`. Keep both
+UART captures active through the reboot; the firmware emits its end marker only
+after the second generation. This is a source-level test which has not itself
+been executed on FPGA; its run remains dependent on the target bitstream and
+board reset profile. See [`apps/warm_boot/README.md`](apps/warm_boot/README.md).
 
 ## Ethos-U85 model flow
 
@@ -342,5 +362,4 @@ For details, see the referenced README files and app documentation:
   test vectors and flash layout.
 * [`apps/u85_model/README.md`](apps/u85_model/README.md) — model image format (`MVL1`),
   run modes (SRAM vs flash) and expected UART output.
-* Per-app notes: `apps/mhu_tests/`, `apps/timer_tests/`, `apps/u85_control/`,
-  `apps/fpu_tests/`.
+* Per-app notes: `apps/mhu_tests/`, `apps/timer_tests/`, `apps/u85_control/`.

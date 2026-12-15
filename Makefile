@@ -142,7 +142,7 @@ ifeq ($(TOOL_CHAIN),ds6)
 	ifeq ($(CPU_TYPE),CM55)
 		CPU_OPTS        = -mcpu=cortex-m55
 	else ifeq ($(CPU_TYPE),CM85)
-		CPU_OPTS        = -mcpu=cortex-m85
+		CPU_OPTS        = -mcpu=cortex-m85+nofp
 	endif
 endif
 
@@ -202,11 +202,16 @@ else
   ARM_TARGET = -O3 -Otime
 endif
 
-ARM_CC_OPTIONS   = $(ARM_TARGET) -c -D_FPU -mthumb -I $(SOFTWARE_DIR)/libs/Device/Include -I $(DEVICE_DIR)/Include -I $(CORE_DIR) -I $(SOFTWARE_DIR)/libs/common/CMSDK \
+M_FPU_OPT = -D_FPU
+ifeq ($(CPU_TYPE),CM85)
+  M_FPU_OPT =
+endif
+
+ARM_CC_OPTIONS   = $(ARM_TARGET) -c $(M_FPU_OPT) -mthumb -I $(SOFTWARE_DIR)/libs/Device/Include -I $(DEVICE_DIR)/Include -I $(CORE_DIR) -I $(SOFTWARE_DIR)/libs/common/CMSDK \
 		   -I $(SOFTWARE_DIR)/libs/Drivers/Include  \
 		   -I $(SOFTWARE_DIR)/libs/common/retarget $(USER_DEFINE)
 
-ifneq ($(filter $(TESTNAME),timer_tests mhu_tests),)
+ifneq ($(filter $(TESTNAME),timer_tests mhu_tests warm_boot dma_tests),)
   # The R5 image must fit in the 16 KiB ITCM that the bootloader fills;
   # -O0 overflows it, so use -O2 for these apps.
   R5_OPT = -O2

@@ -6,40 +6,42 @@
 **Purpose:** Verify DMA350 configuration and SoC-visible data movement,
 completion IRQ, error reporting, and safe abort handling.
 
-**Participants:** R5 configures DMA; M85 may validate shared buffers. **Priority:**
-P1.
+**Participants:** R5 tests channels 0–1 and M85 tests channels 2–3, matching
+the current SoC completion-interrupt routing. Each core configures and verifies
+only its assigned channels. **Priority:** P1.
 
 **Procedure**
 
-1. Build the transfer matrix from the configured DMA master map. Begin with
-   aligned, bounded transfers between a known-readable QSPI image region and
-   legal TCM/shared-SRAM destinations; include shared-to-shared, TCM and
-   external-DDR paths only when the actual address views, implemented memory
-   depth, and DDR initialization are confirmed.
-2. Use several legal lengths around documented alignment/burst boundaries.
-   Fill sources with address- and sequence-dependent data, initialize
-   destinations to a sentinel, and verify every destination byte/word after
-   completion.
-3. Enable only the intended DMA completion/error interrupt. Check channel
-   status, transferred length, destination contents, and interrupt clear.
-4. Where the hardware documents abort/disable semantics, start a sufficiently
-   long transfer, request abort at a controlled point, and verify terminal
-   channel status, no writes beyond the documented completed portion, and
-   correct error/abort interrupt behavior.
-5. For invalid addresses or bus errors, use a documented safe target and
-   recovery path only. If a board fault could hang the fabric, perform that
-   negative case in simulation instead.
-6. Repeat a small transfer while a CPU operates on a separate buffer. Do not
-   overlap buffers until arbitration and coherency requirements are understood.
+1. Use one bounded, private pair of source/destination buffers per core. The
+   board owner must confirm that the selected bitstream exposes each core's
+   private data-memory view to the DMA master before running the FPGA test.
+   Do not substitute shared SRAM, QSPI, or DDR until the actual address views
+   and access policy are confirmed.
+2. On R5, test only channels 0 and 1; on M85, test only channels 2 and 3.
+   Transfer aligned 32-bit words at lengths around the configured cache-line
+   and DMA burst boundaries. Fill sources with sequence-dependent data,
+   initialize destinations to a sentinel, and verify copied words and the
+   untouched destination guard after completion.
+3. Enable done and error interrupts only for the tested channels. Check the
+   captured channel status, bounded interrupt delivery, cleared status, and
+   independent destination readback. Apply cache maintenance for the R5's
+   DMA-owned buffers.
+4. Report unexpected DMA errors and wait timeouts as failures. Do not run
+   invalid-address or abort cases on FPGA until register semantics, fabric
+   behavior, and a board recovery path are documented; use RTL verification
+   for unsafe negative cases.
 
 **Checks and pass criteria**
 
-* Every legal transfer has byte-exact destination data; completion is not
+* Every tested transfer has word-exact destination data; completion is not
   accepted without independent readback.
-* IRQ and status correspond to the correct channel and final outcome.
-* Abort/error cases terminate within a deadline and do not masquerade as
-  successful completion.
-* No out-of-range destination corruption or unexplained CPU stall occurs.
+* Each core uses only its owned channel pair, and IRQ/status correspond to the
+  correct channel and final outcome.
+* All waits are bounded; unexpected error or timeout is not reported as
+  success. Invalid-address and abort behavior remain unverified by this
+  firmware test.
+* No destination guard corruption or unexplained CPU stall occurs.
 
-**Evidence:** Channel/configuration, source/destination views, length/alignment,
-status/IRQ, data-check result, and abort/error details.
+**Evidence:** Core and channel ownership, configuration, source/destination
+views, length/alignment, status/IRQ, cache-maintenance sequence, data-check
+result, and any timeout/error details.

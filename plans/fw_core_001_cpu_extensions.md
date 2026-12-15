@@ -9,12 +9,11 @@ successful firmware build as proof that the hardware implements the extension.
 **Participants:** M85 and R5 when an extension is enabled on that core.
 **Priority:** P1.
 
-**Current configuration note:** The M85 RTL enables the integer MVE subset,
-but has conflicting FPU settings (`FPU(0)` and `CFGFPU=1`). The R5 integration
-parameter `FPU0` defaults to 0. Resolve the elaborated core configurations
-before deciding whether FPU testing is applicable. The existing `fpu_tests`
-application exercises scalar floating-point C operations; it does not test MVE
-and does not resolve the M85 configuration conflict.
+**Current configuration note:** The M85 RTL enables the integer MVE subset and
+disables the FPU (`FPU(0)`, `CFGFPU=0`, `CFGMVE=1`). The R5 integration
+parameter `FPU0` defaults to 0. FPU testing is therefore not applicable to
+either core in this configuration. FW-CORE-001 covers integer MVE only; no
+FPU firmware test is planned.
 
 **Procedure**
 

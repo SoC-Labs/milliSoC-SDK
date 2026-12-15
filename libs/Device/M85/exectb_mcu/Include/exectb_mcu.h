@@ -117,7 +117,7 @@ typedef enum IRQn
 #define __VTOR_PRESENT            1         // Set to 1 if VTOR is present
 #define __NVIC_PRIO_BITS          3         // Number of Bits used for Priority Levels
 #define __Vendor_SysTickConfig    0         // Set to 1 if different SysTick Config is used
-#define __FPU_PRESENT             1         // Set to 1 if FPU is present
+#define __FPU_PRESENT             0         // Set to 1 if FPU is present
 #define __FPU_DP                  0         // Set to 1 if FPU is double precision FPU (default is single precision FPU)
 //#define __ICACHE_PRESENT          0         // Set to 1 if I-Cache is present
 //#define __DCACHE_PRESENT          0         // Set to 1 if D-Cache is present

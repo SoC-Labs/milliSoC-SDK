@@ -23,6 +23,7 @@ int main(void)
     int passed;
 
     UartStdOutInit();
+    printf("TEST_ID=FW-DEBUG-001 CORE=R5 START\n");
     printf("R5 system-bus CoreSight APBIC test\n");
 
     passed = check_component_id("CID0", 0xFF0, 0x0000000D) &&
@@ -31,6 +32,13 @@ int main(void)
              check_component_id("CID3", 0xFFC, 0x000000B1);
 
     printf("R5 DEBUG APBIC %s\n", passed ? "PASS" : "FAIL");
+    if (passed) {
+        printf("TEST_ID=FW-DEBUG-001 CORE=R5 PASS\n");
+        printf("*** TEST PASS ***\n");
+    } else {
+        printf("TEST_ID=FW-DEBUG-001 CORE=R5 FAIL\n");
+        printf("*** TEST FAIL ***\n");
+    }
     UartEndSimulation();
     return passed ? 0 : 1;
 }

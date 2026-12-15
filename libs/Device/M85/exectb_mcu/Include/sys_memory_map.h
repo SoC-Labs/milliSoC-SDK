@@ -17,8 +17,12 @@
 
 
 #define ITCM_BASE           0x00000000UL
+#define ITCM_SIZE           0x10000UL
 #define DTCM_BASE           0x20000000UL
+#define DTCM_SIZE           0x10000UL
 #define SRAM_BASE           0x30000000UL
+#define SHARED_SRAM_BASE    SRAM_BASE
+#define SHARED_SRAM_SIZE    0x20000UL
 
 #define PERIPHERAL_BASE     0x40000000UL
 #define TIMER0_BASE         PERIPHERAL_BASE
@@ -38,9 +42,6 @@
 #define QSPI_CFG_BASE       0x44010000UL
 #define U85_CFG_BASE        0x44032000UL
 #define FLASH_BASE          0x60000000UL
-
-#define ITCM_SIZE       0x10000UL
-
 
 #define PASS_CODE 0xBEEF1AC0
 #define FAIL_CODE 0xDEADBEEF

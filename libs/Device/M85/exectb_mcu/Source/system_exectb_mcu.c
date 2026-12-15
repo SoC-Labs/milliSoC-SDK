@@ -102,19 +102,13 @@ void SystemInit (void)
 void fpu_enable(void) __attribute__ ((noinline));
 void fpu_enable(void)
 {
-  uint32_t value;
-  uint32_t fpu_flag = 0;
-
 #ifdef _FPU
-  fpu_flag = 1;
-#endif
+  uint32_t value;
   value = SCB->CPACR;
   SCB->CPACR = value | 0x00F00000;
   __ISB();
 
-  if (fpu_flag == 1)
-    {
-      asm volatile (
+  asm volatile (
       // Enable the co-processors in CPACR
       "MOV      r0,#0xF00000\n"
       "LDR      r1,=0xE000ED88\n"
@@ -174,13 +168,20 @@ void fpu_enable(void)
       "VMOV.32 s30, r2\n\t"
       "VMOV.32 s31, r2\n\t"
       "ISB\n\t"
-      :
-      :
-      : "r2", "s0"
-      );
-    }
+    :
+    :
+    : "r2", "s0"
+    );
+#endif
 }
 #endif // ifndef NS_IMAGE
+
+#ifndef _FPU
+// The C library calls this during startup; this target has no FPSCR to initialize.
+void _fp_init(void)
+{
+}
+#endif
 
 /* ##########################  Cache functions  #################################### */
 

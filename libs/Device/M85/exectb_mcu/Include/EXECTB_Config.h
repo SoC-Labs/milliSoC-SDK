@@ -115,10 +115,10 @@
 //
 // <h> Processor configuration options
 // <o.0> EXPECTED_FPU: Expected Floating Point Unit
-#define EXPECTED_FPU            1
+#define EXPECTED_FPU            0
 
 // <o.0> EXPECTED_MVE: Expected M-profile Vector Extension
-#define EXPECTED_MVE            2
+#define EXPECTED_MVE            1
 
 // <o.0> EXPECTED_SECEXT: Expected Security Extension
 #define EXPECTED_SECEXT         1
@@ -317,10 +317,10 @@
 #define EXPECTED_BIGEND         0
 
 // <o.0> EXPECTED_CFGFPU: Expected Floating Point Unit Enable <0,1>
-#define EXPECTED_CFGFPU         1
+#define EXPECTED_CFGFPU         0
 
 // <o.0> EXPECTED_CFGMVE: Expected MVE Enable <0-2>
-#define EXPECTED_CFGMVE         2
+#define EXPECTED_CFGMVE         1
 
 // <o.0> EXPECTED_CFGPACBTI: Expected PACBTI Enable <0-1>
 #define EXPECTED_CFGPACBTI         0

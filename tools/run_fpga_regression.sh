@@ -27,7 +27,7 @@ supported_apps=(
     hello
     bus_access
     debug_access
-    fpu_tests
+    dma_tests
     mhu_tests
     sram_tests
     timer_tests
@@ -41,7 +41,7 @@ default_apps=(
     hello
     bus_access
     debug_access
-    fpu_tests
+    dma_tests
     mhu_tests
     sram_tests
     timer_tests

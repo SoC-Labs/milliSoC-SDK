@@ -17,14 +17,19 @@
 
 
 
-#define ITCM_BASE           0x00000000UL
-#define ITCM_SIZE           0x4000UL
-#define DTCM_BASE           0x20000000UL
-#define DTCM_SIZE           0x4000UL
-#define SRAM_BASE           0x20000000UL
-#define SRAM_SIZE           0x4000UL 
+#define ATCM_BASE           0x00000000UL
+#define ATCM_SIZE           0x10000UL
+#define ITCM_BASE           ATCM_BASE
+#define ITCM_SIZE           ATCM_SIZE
+
+#define BTCM_BASE           0x20000000UL
+#define BTCM_SIZE           0x8000UL
+#define DTCM_BASE           BTCM_BASE
+#define DTCM_SIZE           BTCM_SIZE
+#define SRAM_BASE           BTCM_BASE
+#define SRAM_SIZE           BTCM_SIZE
 #define SHARED_SRAM_BASE    0x30000000UL
-#define SHARED_SRAM_SIZE    0x8000UL
+#define SHARED_SRAM_SIZE    0x20000UL
 
 #define PERIPHERAL_BASE     0x40000000UL
 #define TIMER0_BASE         PERIPHERAL_BASE

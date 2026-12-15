@@ -7,8 +7,14 @@
 DAP access and the routed M85 trace output, without claiming firmware alone can
 test SWD/JTAG or trace pins.
 
-**Participants:** R5 firmware plus authorized external debug host. **Priority:**
-P1.
+**Participants:** R5 and M85 firmware plus an authorized external debug host.
+**Priority:** P1.
+
+**Current implementation note:** The firmware performs the CPU-side APBIC ID
+checks on both cores. The M85 prepares an eight-word signature at
+`0x3000_0100` for external AP1 inspection. The current R5 MPU setup does not
+map shared SRAM, so the R5 firmware does not write that region. Firmware
+results do not substitute for external DAP or physical trace-capture evidence.
 
 **Procedure**
 
