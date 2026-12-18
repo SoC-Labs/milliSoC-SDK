@@ -392,7 +392,7 @@ $(BOOTROM_HEX):
 # ---------------------------------------------------------------------------------------
 # Override any of these on the command line, e.g.
 #   make run_hw TESTNAME=u85_control M85_COM=COM3 R5_COM=COM7
-DSTREAM_CONN  ?= TCP:192.168.137.59
+DSTREAM_CONN  ?= USB:dstream
 CDB_ROOT      ?= $(SOFTWARE_DIR)/milliSoC/
 CDB_ENTRY     ?= SoCLabs::milliSoC::Bare Metal Debug::Bare Metal Debug::Cortex-M85::DSTREAM
 FLASH_BASE    ?= 0x000000

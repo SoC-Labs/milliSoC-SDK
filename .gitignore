@@ -1,5 +1,8 @@
 build
 
+# Optional test build scripts
+apps/fw_boot_001/build.sh~
+
 AGENTS.md
 /.metadata/
 __pycache__/

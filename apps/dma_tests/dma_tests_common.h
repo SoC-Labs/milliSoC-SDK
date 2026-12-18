@@ -157,6 +157,7 @@ static int dma_test_transfer(uint32_t channel, uint32_t buffer,
 
 static int dma_test_run(uint32_t first_channel, const char *core)
 {
+    printf("DMA Test Configure\n");
     for (uint32_t channel = first_channel;
          channel < first_channel + 2U; ++channel) {
         dma_test_irq_count[channel] = 0U;
@@ -168,7 +169,7 @@ static int dma_test_run(uint32_t first_channel, const char *core)
         }
         dma_test_configure_channel(channel);
     }
-
+    printf("DMA Test Transfer\n");
     for (uint32_t channel = first_channel;
          channel < first_channel + 2U; ++channel) {
         uint32_t buffer = channel - first_channel;

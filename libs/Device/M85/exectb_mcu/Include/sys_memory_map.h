@@ -39,7 +39,7 @@
 #define MHU_REC             0x40060000UL // to 0x4007FFFF
 #define ADA_DMA_S_BASE      0x44000000UL
 #define ADA_DMA_NS_BASE     0x44000000UL
-#define QSPI_CFG_BASE       0x44010000UL
+#define SDIO_BASE           0x44002000UL
 #define U85_CFG_BASE        0x44032000UL
 #define FLASH_BASE          0x60000000UL
 

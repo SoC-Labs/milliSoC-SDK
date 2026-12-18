@@ -3,8 +3,8 @@
     <debug_and_trace_config>
         <debug>
             <config_item name="TRSTOnConnect">1</config_item>
-            <config_item name="SRSTOnConnect">0</config_item>
-            <config_item name="AllowTRST">0</config_item>
+            <config_item name="SRSTOnConnect">1</config_item>
+            <config_item name="AllowTRST">1</config_item>
             <config_item name="DoSoftTRST">1</config_item>
             <config_item name="TRSTHoldTime">10</config_item>
             <config_item name="TRSTPostResetTime">10</config_item>
@@ -12,7 +12,7 @@
             <config_item name="PostResetDelay">1000</config_item>
             <config_item name="Linked_SRST_TRST">0</config_item>
             <config_item name="ProbeMode">1</config_item>
-            <config_item name="SWJEnable">1</config_item>
+            <config_item name="SWJEnable">0</config_item>
             <config_item name="PowerUpGPR">0</config_item>
             <config_item name="GPRPollCount">10</config_item>
         </debug>
@@ -209,9 +209,9 @@
     <extension name="ds">
         <platform_info info_url="" manufacturer="SoCLabs" title="milliSoC"/>
         <connection address=""/>
-        <jtag_clock adaptive="false" autotune_enable="false" speed="10000000"/>
+        <jtag_clock adaptive="false" autotune_enable="false" speed="20000000"/>
         <scctimeout value="60000"/>
-        <debug_activities debug_vehicle="DSTREAM:DSTREAM_ST:DSTREAM_PT:REALVIEW_ICE:ULINKPRO:ULINKPRO_D:ULINK2">
+        <debug_activities debug_vehicle="DSTREAM:DSTREAM_ST:DSTREAM_PT:REALVIEW_ICE:ULINKPRO:ULINKPRO_D:ULINK2:CMSIS_DAP:FTDI_MPSSE_JTAG:ST_LINK">
             <debug_activity connection_id="Cortex-M85" name="Cortex-M85" type="SINGLE_CORE">
                 <debug_option type="BARE_METAL"/>
             </debug_activity>
@@ -251,6 +251,29 @@
             <debug_vehicle_connection>
                 <connection_config type="ULINKpro D">
                     <config_item name="RddiProbeConfig">Firm=ulinkpro-d.bin</config_item>
+                </connection_config>
+            </debug_vehicle_connection>
+            <debug_vehicle_connection>
+                <connection_config type="CMSIS-DAP">
+                    <config_item name="RddiProbeConfig">PrioritizeV2=True</config_item>
+                </connection_config>
+            </debug_vehicle_connection>
+            <debug_vehicle_connection>
+                <connection_config type="FTDI MPSSE JTAG">
+                    <config_item name="RddiProbeConfig">GPIOL0=Low</config_item>
+                    <config_item name="RddiProbeConfig">GPIOL1=High</config_item>
+                    <config_item name="RddiProbeConfig">GPIOL2=High</config_item>
+                    <config_item name="RddiProbeConfig">GPIOL3=Input</config_item>
+                    <config_item name="RddiProbeConfig">GPIOH0=TRST</config_item>
+                    <config_item name="RddiProbeConfig">GPIOH1=SRST</config_item>
+                    <config_item name="RddiProbeConfig">GPIOH2=High</config_item>
+                    <config_item name="RddiProbeConfig">GPIOH3=High</config_item>
+                    <config_item name="RddiProbeConfig">GPIOH4=High</config_item>
+                    <config_item name="RddiProbeConfig">GPIOH5=High</config_item>
+                    <config_item name="RddiProbeConfig">GPIOH6=High</config_item>
+                    <config_item name="RddiProbeConfig">GPIOH7=High</config_item>
+                    <config_item name="RddiProbeConfig">SRST_Invert=True</config_item>
+                    <config_item name="RddiProbeConfig">TRST_Invert=False</config_item>
                 </connection_config>
             </debug_vehicle_connection>
         </debug_vehicle_connections>
