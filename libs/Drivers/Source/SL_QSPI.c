@@ -32,31 +32,41 @@ int SPI_STARTUP(SL_AHB_QSPI_TypeDef *SL_AHB_QSPI){
     uint32_t ID;
     // Check first if warm reset
     if(SL_AHB_QSPI->CTRL == 0){
+        // Reset SPI device
         SPI_RESET(SL_AHB_QSPI);
         ID=SPI_READ_JEDIC(SL_AHB_QSPI);
         if((ID==0xFFFFFFFF)||(ID==0x00000000)){
-            return 1;
-        } else {
-            if((ID&0xFF)!=0xBF){
-                SET_QIO_MODE_CMD = 0x35;
-                SL_AHB_QSPI->AHB_CMD = (8<<SL_AHB_QSPI_SPI_CMD_N_Dummy_Pos) + 0x0B;
-                SET_QPI_MODE(SL_AHB_QSPI);
-                QPI_SET_CONT_READ_MICRON(SL_AHB_QSPI);
-                QPI_READ_WORDS_no_data(SL_AHB_QSPI, 0x00000000, 1, 10, 0);
-                SL_AHB_QSPI->CTRL |= (1<<25);
-                QPI_READ_WORDS_no_data(SL_AHB_QSPI, 0x00001000, 1, 8, 1);
-                QPI_SET_AHB_MODE(SL_AHB_QSPI);        
-            } else{
-                SL_AHB_QSPI->AHB_CMD = (4<<SL_AHB_QSPI_SPI_CMD_N_Dummy_Pos) + 0x0B;
-                SET_QPI_MODE(SL_AHB_QSPI);
-                QPI_READ_WORDS_no_data(SL_AHB_QSPI, 0x00000000, 1, 6, 0);
-                QPI_SET_CONT_READ(SL_AHB_QSPI);
-                QPI_READ_WORDS_no_data(SL_AHB_QSPI, 0x00001000, 1, 4, 1);
-                QPI_SET_AHB_MODE(SL_AHB_QSPI);        
+            // Flash device may not have reset and so will miss any SPI commands
+            SL_AHB_QSPI->CTRL |= SL_AHB_QSPI_CTRL_QIO_Msk; // Set back to SPI mode after reset
+            SPI_RESET(SL_AHB_QSPI);
+            SL_AHB_QSPI->CTRL ^= SL_AHB_QSPI_CTRL_QIO_Msk; // Set back to SPI mode after reset
+            ID=SPI_READ_JEDIC(SL_AHB_QSPI);
+            
+            if((ID==0xFFFFFFFF)||(ID==0x00000000)){
+                // Still nothing responding
+                return 1;
             }
-            __disable_irq();
-            return 0;
+        } 
+        
+        if((ID&0xFF)!=0xBF){
+            SET_QIO_MODE_CMD = 0x35;
+            SL_AHB_QSPI->AHB_CMD = (8<<SL_AHB_QSPI_SPI_CMD_N_Dummy_Pos) + 0x0B;
+            SET_QPI_MODE(SL_AHB_QSPI);
+            QPI_SET_CONT_READ_MICRON(SL_AHB_QSPI);
+            QPI_READ_WORDS_no_data(SL_AHB_QSPI, 0x00000000, 1, 10, 0);
+            SL_AHB_QSPI->CTRL |= (1<<25);
+            QPI_READ_WORDS_no_data(SL_AHB_QSPI, 0x00001000, 1, 8, 1);
+            QPI_SET_AHB_MODE(SL_AHB_QSPI);        
+        } else{
+            SL_AHB_QSPI->AHB_CMD = (4<<SL_AHB_QSPI_SPI_CMD_N_Dummy_Pos) + 0x0B;
+            SET_QPI_MODE(SL_AHB_QSPI);
+            QPI_READ_WORDS_no_data(SL_AHB_QSPI, 0x00000000, 1, 6, 0);
+            QPI_SET_CONT_READ(SL_AHB_QSPI);
+            QPI_READ_WORDS_no_data(SL_AHB_QSPI, 0x00001000, 1, 4, 1);
+            QPI_SET_AHB_MODE(SL_AHB_QSPI);        
         }
+        __disable_irq();
+        return 0;
     }
     else {
         __disable_irq();

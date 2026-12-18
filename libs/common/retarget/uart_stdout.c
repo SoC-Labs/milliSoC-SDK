@@ -30,8 +30,8 @@
 
 #include "uart_stdout.h"
 #include "CMSDK.h"
-#define CLKFREQ    100000000
-#define BAUDRATE   3125000
+#define CLKFREQ    30000000
+#define BAUDRATE   250000
 #define BAUDCLKDIV (CLKFREQ / BAUDRATE)
 
 void UartStdOutInit(void)
