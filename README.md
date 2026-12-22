@@ -67,11 +67,24 @@ Notes:
 | `0x4004_0000`–`0x4005_FFFF` | MHU send (postbox) |
 | `0x4006_0000`–`0x4007_FFFF` | MHU receive (mailbox) |
 | `0x4400_0000` | AXI DMA controller (ADB400) |
+| `0x4400_2000` | SDIO / SD-card controller (M85-only access) |
 | `0x4401_0000` | QSPI controller |
-| `0x4402_0000` | VIC (interrupt controller) |
-| `0x4403_0000` | SYSCTRL (core reset/release, boot control) |
+| `0x4402_0000` | VIC (interrupt controller, R5-only) |
+| `0x4403_0000` | SYSCTRL (core reset/release, boot control; R5-only) |
 | `0x4403_2000` | Ethos-U85 control, queue and PMU registers |
 | `0x6000_0000`–`0xFFFF_FFFF` | QSPI XiP / AHB flash window (QSPI maps to `0x6000`, rest is reserved for future use) |
+
+Notes:
+
+* **Core-restricted blocks:** the SDIO controller (`0x4400_2000`) can only be
+  reached by the M85; the VIC (`0x4402_0000`) and SYSCTRL (`0x4403_0000`) can
+  only be reached by the R5 — an M85 access to either of those hangs the bus.
+* The SDIO controller's RX FIFO depth is a build parameter (`LGFIFO` in the RTL
+  instantiation): the controller deliberately clamps the software-programmed
+  block length to it, so a FIFO smaller than one sector (512 B, i.e.
+  `LGFIFO` < 9) truncates every block read and breaks the controller's CRC
+  framing. The RTL project now carries `LGFIFO=9`; see
+  [Active issues](#active-issues-and-workarounds).
 
 The memory addresses and source-derived capacities are defined by
 `libs/Device/R5/Include/sys_memory_map.h` and
@@ -85,15 +98,20 @@ behavior should still be confirmed against the programmed target bitstream.
 apps/           test/demo applications, one directory per app
                   <app>/<app>_M.c   Cortex-M85 (Thumb)
                   <app>/<app>_R.c   Cortex-R5 (ARM mode)
+                  common/           cross-app helpers (e.g. m85_trace.h)
 bootloader/     R5 boot loader; `bootrom_gen.py` converts its hex into bootrom.sv
 libs/
   CMSIS/        CMSIS core and device headers
   Device/M85/   M85 startup, system init and device headers
   Device/R5/    R5 startup and system memory map
   Device/Include/millisoc_platform_m.h, millisoc_platform_r.h
-  Drivers/      QSPI, DMA, VIC, MHU and Ethos-U85 register definitions
+  Drivers/      QSPI, DMA, VIC, MHU, SDIO and Ethos-U85 register definitions
+                (incl. the ported SoC Labs SDIO driver and its FatFs disk glue)
   common/       retarget (printf over UART) and CMSDK helpers
+  fatfs/        FatFs R0.16 filesystem (ff.c, ff.h, ffconf.h, diskio.h)
 models/         .tflite sources, Vela config, generated test vectors
+plans/          per-verification-task plans, tracked against
+                plans/firmware_verification_procedure.md
 scatter/        armlink scatter files (M85, R5, boot ROM)
 tools/          Image and tooling: concat_hex.py, model_to_image.py, hw_run.py, gen_test_vectors.py
 armdbg/         Arm Debugger scripts (flash programmer, boot/reset helpers)
@@ -138,8 +156,9 @@ Outputs land in `build/<app>/`:
 ### Run on the FPGA
 
 These targets require a DSTREAM connection to the SoC Labs board. Defaults:
-M85 `COM3`, R5 `COM7`, 250000 baud, DSTREAM at `192.168.137.59`. Override:
-`M85_COM=`, `R5_COM=`, `UART_BAUD=`, `DSTREAM_CONN=`.
+M85 `COM3`, R5 `COM7`, 250000 baud, DSTREAM connection `USB:dstream`.
+Override: `M85_COM=`, `R5_COM=`, `UART_BAUD=`, `DSTREAM_CONN=` (e.g.
+`TCP:<rvi>`).
 
 ```sh
 make flash_hw TESTNAME=mhu_tests   # program the image, leave UARTs alone
@@ -164,7 +183,9 @@ bash tools/run_fpga_regression.sh --list
 The script does not include `cold_boot`, `warm_boot`, or `core_extensions` in
 its default set. Those apps require separate board procedures or a dedicated
 run. `reset_control` is also excluded unless
-`--include-reset-control` is explicitly passed.
+`--include-reset-control` is explicitly passed. `sdio_regs` and `dram_tests`
+are not in the script's app set; run them manually with
+`make run_hw TESTNAME=<app>`.
 
 ## How an image boots
 
@@ -249,6 +270,9 @@ stay below `MODEL_FLASH_BASE` (`0x008000`) if you want to append a model to it.
 | `core_extensions` | M85 integer-MVE instruction smoke; FPU is not present in the M85 or R5 configuration. |
 | `debug_access` | FW-DEBUG-001: M85/R5 APBIC ID probes, an M85 shared-SRAM signature for external DAP AP1 reads, and an M85 ITM trace window. External DAP access and physical trace capture still require board-side evidence. |
 | `dma_tests` | FW-DMA-001: R5 channels 0–1 and M85 channels 2–3; aligned local-memory transfers across cache-line and burst boundaries, completion/error IRQs, status checks, and destination readback. Invalid-address and abort cases are excluded until a safe board recovery path is documented. |
+| `sdio_tests` | M85-only FAT32 SD-card bring-up: mounts the card through the ported SoC Labs SDIO driver + FatFs R0.16, enumerates the root directory, reads a file and checksums it. The R5 side is an idle stub. Requires a bitstream whose SDIO RX FIFO holds at least one sector (`LGFIFO` ≥ 9). Passes fully on the current bitstream; part of the regression script. |
+| `sdio_regs` | Raw register probe for the SDIO controller at `0x4400_2000`: scans all registers, discovers the PHY writable mask, exercises the FIFO A/B loopback and checks the SDIO-internal DMA address width. Diagnostic companion to `sdio_tests`. |
+| `dram_tests` | M85-owned DDR4 stress test against external DRAM at `0x9000_0000` (the address is defined locally in the app, not in the memory-map headers). |
 | `bus_access` | Placeholder: prints a banner only. |
 | `u85_tests` | Scratchpad for direct Ethos-U85 register pokes (ID, PMU, queue base/size, `BASEP_ARRAY` with hard-coded addresses). |
 | `u85_control` | Ethos-U85 control path: ID and soft reset, memory attributes, regions, `BASEP_ARRAY`, a hand-built DMA command stream and repeated launches. |
@@ -334,6 +358,16 @@ FPGA builds:
   are reliable. A new FPGA build is targeting this and other issues.
 * **M85 and the QSPI controller:** The M85 cannot access the QSPI registers
   (`0x4401_0000`); flash operations run from the R5 boot loader.
+* **VIC and SYSCTRL are R5-only:** M85 accesses to the VIC (`0x4402_0000`) or
+  SYSCTRL (`0x4403_0000`) hang the bus. The SDIO controller (`0x4400_2000`)
+  is the reverse — only the M85 is wired to it.
+* **SDIO controller RX FIFO depth (fixed in RTL, verified):** the SDIO
+  controller clamps the software-programmed block length to its `LGFIFO`
+  parameter. The earlier bitstream used `LGFIFO=7` (128-byte FIFO), which
+  truncated every block read to 128 bytes and broke the controller's CRC
+  framing. The RTL project now sets `LGFIFO=9` (exactly one 512-byte sector);
+  that build is verified on hardware — mount, directory enumeration and file
+  open all pass. Keep `LGFIFO` ≥ 9 in any future RTL change.
 * **NPU and the QSPI XiP window:** The Ethos-U85 lacks AXI access to the QSPI
   XiP window at `0x60000000`, so `u85_model` copies the model into SRAM before
   launching (`MODEL_RUN_FROM_FLASH=0`). Direct-from-flash mode requires RTL changes.

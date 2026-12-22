@@ -135,6 +135,32 @@ else
   APP_DEPS =
 endif
 
+# ---------------------------------------------------------------------------------------
+# Per-app extra M85 sources
+# ---------------------------------------------------------------------------------------
+# APP_EXTRA_M_SRCS lists sources that are compiled with the M85 options
+# (ARM_CC_OPTIONS) and linked into the M85 image only - the R5 image is
+# unchanged.  Each source <name>.c produces build/<app>/extra_<name>.o via
+# the pattern rule below (found through the vpath directive).
+#
+# sdio_tests pulls in the ported SoC Labs SDIO driver, the FatFs disk glue
+# and FatFs itself.  Only the M85 can reach the SDIO controller (0x44002000),
+# so the R5 side of the app is an idle stub.  SDIO_DEBUG=0 keeps the driver's
+# per-command debug output OFF the UART (the design works as of 22 Dec with the
+# LGFIFO=9 bitstream); flip to 1 if you need bring-up traces again.
+ifeq ($(TESTNAME),sdio_tests)
+  APP_EXTRA_M_SRCS = $(SOFTWARE_DIR)/libs/Drivers/Source/sdiodrv.c \
+		     $(SOFTWARE_DIR)/libs/Drivers/Source/sdio_diskio.c \
+		     $(SOFTWARE_DIR)/libs/fatfs/ff.c
+  APP_DEFINES += -DSDIO_DEBUG=0
+else
+  APP_EXTRA_M_SRCS =
+endif
+
+EXTRA_M_OBJS = $(patsubst %, $(BUILD_DIR)/$(TESTNAME)/extra_%.o, \
+		$(notdir $(basename $(APP_EXTRA_M_SRCS))))
+vpath %.c $(sort $(dir $(APP_EXTRA_M_SRCS)))
+
 # Tool chain : ds5 / gcc / keil
 TOOL_CHAIN      = ds6
 
@@ -209,6 +235,7 @@ endif
 
 ARM_CC_OPTIONS   = $(ARM_TARGET) -c $(M_FPU_OPT) -mthumb -I $(SOFTWARE_DIR)/libs/Device/Include -I $(DEVICE_DIR)/Include -I $(CORE_DIR) -I $(SOFTWARE_DIR)/libs/common/CMSDK \
 		   -I $(SOFTWARE_DIR)/libs/Drivers/Include  \
+		   -I $(SOFTWARE_DIR)/libs/fatfs \
 		   -I $(SOFTWARE_DIR)/libs/common/retarget $(USER_DEFINE)
 
 ifneq ($(filter $(TESTNAME),timer_tests mhu_tests warm_boot dma_tests),)
@@ -295,8 +322,14 @@ $(BUILD_DIR)/common/uart_stdout_M.o : $(SOFTWARE_DIR)/libs/common/retarget/uart_
 $(BUILD_DIR)/common/$(STARTUP_FILE)_M.o : $(STARTUP_DIR)/$(STARTUP_FILE).c $(DEPS_LIST)
 	$(CC_TOOL) $(ARM_CC_OPTIONS) $(CPU_OPTS) $< -o  $@
 
-$(BUILD_DIR)/$(TESTNAME)/$(TESTNAME)_M.ELF : $(BUILD_DIR)/$(TESTNAME)/$(TESTNAME)_M.o $(BUILD_DIR)/common/$(SYSTEM_FILE)_M.o $(BUILD_DIR)/common/$(STARTUP_FILE)_M.o $(BUILD_DIR)/common/retarget_M.o $(BUILD_DIR)/common/uart_stdout_M.o
-	armlink $(ARM_LINK_M_OPTIONS) $(BUILD_DIR)/$(TESTNAME)/$(TESTNAME)_M.o $(BUILD_DIR)/common/$(SYSTEM_FILE)_M.o  $(BUILD_DIR)/common/$(STARTUP_FILE)_M.o $(BUILD_DIR)/common/retarget_M.o $(BUILD_DIR)/common/uart_stdout_M.o -o $@
+# Extra M85 sources (APP_EXTRA_M_SRCS above): one object per source, compiled
+# with the same M85 options and linked into the M85 image only.
+$(EXTRA_M_OBJS) : $(BUILD_DIR)/$(TESTNAME)/extra_%.o : %.c $(DEPS_LIST)
+	mkdir -p $(BUILD_DIR)/$(TESTNAME)
+	$(CC_TOOL) $(ARM_CC_OPTIONS) $(CPU_OPTS) $(APP_DEFINES) $< -o $@
+
+$(BUILD_DIR)/$(TESTNAME)/$(TESTNAME)_M.ELF : $(BUILD_DIR)/$(TESTNAME)/$(TESTNAME)_M.o $(BUILD_DIR)/common/$(SYSTEM_FILE)_M.o $(BUILD_DIR)/common/$(STARTUP_FILE)_M.o $(BUILD_DIR)/common/retarget_M.o $(BUILD_DIR)/common/uart_stdout_M.o $(EXTRA_M_OBJS)
+	armlink $(ARM_LINK_M_OPTIONS) $(BUILD_DIR)/$(TESTNAME)/$(TESTNAME)_M.o $(BUILD_DIR)/common/$(SYSTEM_FILE)_M.o  $(BUILD_DIR)/common/$(STARTUP_FILE)_M.o $(BUILD_DIR)/common/retarget_M.o $(BUILD_DIR)/common/uart_stdout_M.o $(EXTRA_M_OBJS) -o $@
 
 $(BUILD_DIR)/$(TESTNAME)/$(TESTNAME)_M.hex : $(BUILD_DIR)/$(TESTNAME)/$(TESTNAME)_M.ELF
 	fromelf --bin $< --output $(BUILD_DIR)/$(TESTNAME)/$(TESTNAME).bin
@@ -394,7 +427,7 @@ $(BOOTROM_HEX):
 #   make run_hw TESTNAME=u85_control M85_COM=COM3 R5_COM=COM7
 DSTREAM_CONN  ?= USB:dstream
 CDB_ROOT      ?= $(SOFTWARE_DIR)/milliSoC/
-CDB_ENTRY     ?= SoCLabs::milliSoC::Bare Metal Debug::Bare Metal Debug::Cortex-M85::DSTREAM
+CDB_ENTRY     ?= SoCLabs::milliSoC::Bare Metal Debug::Bare Metal Debug::Cortex-R5::DSTREAM
 FLASH_BASE    ?= 0x000000
 M85_COM       ?= COM3
 R5_COM        ?= COM7
