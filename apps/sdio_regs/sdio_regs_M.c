@@ -37,6 +37,15 @@
  *   while (sd_cmd & SDIO_HWRESET)           -> CMD status bit 25
  *   while (SPEED_SLOW != (sd_phy & 0xff))  -> PHY bits [7:0] == 0x41
  * Section [8] reports both conditions directly.
+ *
+ * Section [9] verifies the SDIO interrupt path.  The controller's o_int
+ * (sdaxil.v:1607) is a one-cycle pulse per event (command complete, TX/RX
+ * done, command error, DMA interrupt, card-busy release), suppressed while
+ * operations are ongoing.  It is wired as Mx_CPU_IRQs[66] = SDIO_IRQ
+ * (millisoc_system.sv:430) -> M85 NVIC IRQ 66 (SDIO_IRQn in exectb_mcu.h).
+ * boot_exectb_mcu.c now carries vector slots for IRQ 65 (U85) and 66 (SDIO)
+ * with weak while(1) traps; the strong SDIO_IRQHandler below overrides the
+ * trap and counts pulses.
  */
 
 #include "millisoc_platform_m.h"
@@ -55,6 +64,26 @@
 /* Driver constants mirrored from libs/Drivers/Source/sdiodrv.c */
 #define SDIO_RESET_MAGIC	0x52000000u	/* SDIO_RESET: asserts soft reset */
 #define SDIO_NULLCMD_REM	0x00040080u	/* SDIO_NULLCMD | SDIO_REMOVED */
+/* Command-word encoding (sdaxil.v:236-240): bits[7:6] = prefix, where
+ * CMD_PREFIX = 2'b01 and NUL_PREFIX = 2'b00; bits[5:0] = command index;
+ * bits[9:8] = reply type (RNO_REPLY = 2'b00).  A CMD write whose bits[7:6]
+ * is neither 01 nor 00 (e.g. 0x80 / 0x00040080, bits[7:6] = 2'b10) falls
+ * through the whole new_cmd_request decode (sdaxil.v:538-606) and issues NO
+ * command -- the driver's SDIO_NULLCMD = 0x80 has this same latent quirk
+ * (harmless there: SD cards power up idle, so CMD0 is never strictly needed).
+ * CMD0 (GO_IDLE_STATE, index 0, no reply expected) therefore needs 0x40.
+ *
+ * Bit 18 (CARD_REMOVED_BIT) MUST also be set on the first CMD write:
+ * r_card_removed boots at 1 (sdaxil.v:1551) and is cleared ONLY by a CMD
+ * write with bit 18=1 (sdaxil.v:1557-1559; the driver does this via
+ * SDIO_NULLCMD|SDIO_REMOVED in sdio_init).  While card_removed=1 and
+ * OPT_CARD_DETECT=1: (a) o_soft_reset is held (sdaxil.v:428) so every
+ * command/write is ignored, and (b) the type-E card-detect IRQ condition
+ * (card_present && card_removed, sdaxil.v:1662) is evaluated AFTER all the
+ * suppression logic, holding o_int HIGH -> a level-triggered IRQ storm that
+ * hangs the M85 as soon as NVIC IRQ 66 is enabled.  So the trigger value is
+ * 0x00040040 = REMOVED bit | CMD_PREFIX | index 0. */
+#define SDIO_CMD0		0x00040040u	/* CARD_REMOVED | CMD_PREFIX | index 0 */
 #define SDIOCK_SPEED_MASK	0x000000ffu
 #define SDIOCK_400KHZ		0x41u		/* SPEED_SLOW */
 #define PHY_RTL_WRITABLE_MASK	0x0018b100u	/* sdaxil.v faxil_register MASK */
@@ -70,6 +99,17 @@ static void check(const char *name, int ok)
 	if (!ok)
 		checks_failed++;
 	printf("M85: CHECK %-28s : %s\n", name, ok ? "PASS" : "FAIL");
+}
+
+/* SDIO controller interrupt counter.  o_int pulses one cycle per controller
+ * event (see the file header), so this counts IRQ exceptions taken, which is
+ * >= the number of distinct pulse bursts.  The weak while(1) trap in
+ * boot_exectb_mcu.c is overridden by this strong definition. */
+static volatile uint32_t sdio_irq_count;
+
+void SDIO_IRQHandler(void)
+{
+	sdio_irq_count++;
 }
 
 static void fault_dump(const char *who)
@@ -185,10 +225,10 @@ int main(void)
 	 * 0 in [6:0]).  Then bounded-wait for cmd_busy (status bit 14) to clear
 	 * -- this is sdio_init()'s first wait loop's territory. */
 	probe_point = "WR CMD (release soft reset, issue CMD0)";
-	printf("M85: [3] CMD write 0x00040080 (NULLCMD|REMOVED -> releases soft "
-	       "reset, issues CMD0)\n");
+	printf("M85: [3] CMD write 0x%08lx (CMD_PREFIX|index 0 -> real CMD0, "
+	       "releases soft reset)\n", (unsigned long)SDIO_CMD0);
 	printf("M85:   writing CMD ...\n");
-	base[SDIO_REG_CMD] = SDIO_NULLCMD_REM;
+	base[SDIO_REG_CMD] = SDIO_CMD0;
 	int busy_cleared = 0;
 	for (long i = 0; i < 10000000L; i++) {
 		if (!(base[SDIO_REG_CMD] & (1u << 14))) {
@@ -315,6 +355,136 @@ int main(void)
 	printf("M85:   sdio_init wait loop 2 (PHY[7:0] == 0x41 400kHz): %s\n",
 	       ((phy_final & SDIOCK_SPEED_MASK) == SDIOCK_400KHZ)
 	       ? "passes" : "WOULD SPIN (field != 0x41)");
+
+	/* [9] SDIO interrupt wiring (NVIC IRQ 66 = SDIO_IRQn).  Verify the
+	 * whole path: NVIC enable -> o_int pulse -> vector slot -> handler.
+	 * o_int is a one-cycle pulse per controller event, suppressed while
+	 * operations are ongoing (sdaxil.v:1607), so:
+	 *   - an idle controller must produce no IRQs,
+	 *   - issuing CMD0 (command-complete = type-A interrupt) must pulse it,
+	 *   - once idle again the line must stay quiet (no stuck level). */
+	printf("M85: [9] SDIO IRQ wiring (NVIC IRQ %d)\n", (int)SDIO_IRQn);
+	{
+		uint32_t ictr = ICB->ICTR;
+		printf("M85:   NVIC ICTR = 0x%08lx (INTLINESNUM = %lu -> %lu IRQ lines)\n",
+		       (unsigned long)ictr,
+		       (unsigned long)(ictr & ICB_ICTR_INTLINESNUM_Msk),
+		       (unsigned long)(((ictr & ICB_ICTR_INTLINESNUM_Msk) + 1u) * 32u));
+
+		sdio_irq_count = 0;
+		NVIC_ClearPendingIRQ(SDIO_IRQn);
+		NVIC_SetPriority(SDIO_IRQn, 0U);
+		NVIC_EnableIRQ(SDIO_IRQn);
+		__enable_irq();
+		int enabled = (NVIC->ISER[SDIO_IRQn >> 5] &
+			       (1u << (SDIO_IRQn & 31u))) != 0;
+		printf("M85:   ISER readback after NVIC_EnableIRQ: %s\n",
+		       enabled ? "enabled" : "NOT enabled");
+		check("[9] SDIO IRQ enabled in NVIC", enabled);
+
+		/* Software self-test: NVIC->STIR forces IRQ 66 through the NVIC
+		 * without touching the SDIO wire.  If the handler counts it, the
+		 * whole NVIC -> vector -> handler path works, and any failure of
+		 * the hardware trigger below is the physical wire / bitstream,
+		 * not software. */
+		{
+			uint32_t c0 = sdio_irq_count;
+			NVIC->STIR = (uint32_t)SDIO_IRQn;
+			int stir_ok = 0;
+			for (long i = 0; i < 1000000L; i++) {
+				if (sdio_irq_count != c0) {
+					stir_ok = 1;
+					break;
+				}
+			}
+			printf("M85:   STIR self-test: count %lu -> %lu (%s)\n",
+			       (unsigned long)c0, (unsigned long)sdio_irq_count,
+			       stir_ok ? "handler ran" : "NO EXCEPTION");
+			check("[9] STIR self-test (NVIC path)", stir_ok);
+		}
+
+		/* Idle baseline: nothing on the SD bus, so the count must not
+		 * change while idle (relative quiescence). */
+		uint32_t idle_cnt = sdio_irq_count;
+		for (long i = 0; i < 2000000L; i++)
+			(void)base[SDIO_REG_CMD];
+		printf("M85:   idle baseline: count %lu, stable: %s\n",
+		       (unsigned long)sdio_irq_count,
+		       (sdio_irq_count == idle_cnt) ? "yes" : "NO (rising)");
+		check("[9] no IRQs while idle", sdio_irq_count == idle_cnt);
+
+		/* Trigger A: 16 plain CMD0s (no soft-reset magic), each verified to
+		 * have actually completed by observing cmd_busy (CMD status bit 14)
+		 * go 1 then 0.  cmd_busy going 1->0 requires the controller to have
+		 * seen i_cmd_done (sdaxil.v:666-669), and on that very cycle the
+		 * type-A o_int condition (i_cmd_done && cmd_busy, sdaxil.v:1617) is
+		 * necessarily true with no suppression applying (all six suppression
+		 * conditions ruled out for a plain CMD0) -- so if the
+		 * Mx_CPU_IRQs[66] = SDIO_IRQ wiring is in the bitstream, every
+		 * completed CMD0 must raise the NVIC pending bit.  A zero delta here
+		 * across verified completions proves the wire is NOT in the bitstream
+		 * (the bitstream predates the wiring edit), not a trigger artifact. */
+		printf("M85:   trigger A: 16x real CMD0 (0x40, each verified busy 1->0) ...\n");
+		uint32_t trig_a_base = sdio_irq_count;
+		int trig_a_done = 0, trig_a_swallowed = 0;
+		for (int n = 0; n < 16; n++) {
+			base[SDIO_REG_CMD] = SDIO_CMD0;
+			int saw_busy = 0;
+			for (long i = 0; i < 2000000L; i++) {
+				if (base[SDIO_REG_CMD] & (1u << 14)) { saw_busy = 1; break; }
+			}
+			int busy_cleared = 0;
+			for (long i = 0; i < 20000000L; i++) {
+				if (!(base[SDIO_REG_CMD] & (1u << 14))) { busy_cleared = 1; break; }
+			}
+			if (saw_busy && busy_cleared)
+				trig_a_done++;
+			else
+				trig_a_swallowed++;
+		}
+		printf("M85:   trigger A: %d/16 CMD0s completed (busy observed 1->0), %d swallowed\n",
+		       trig_a_done, trig_a_swallowed);
+		check("[9] trigger A: CMD0s executed (busy 1->0 observed)", trig_a_done > 0);
+		uint32_t trig_a_cnt = sdio_irq_count;
+		printf("M85:   trigger A: IRQ count %lu -> %lu (rose by %lu)\n",
+		       (unsigned long)trig_a_base, (unsigned long)trig_a_cnt,
+		       (unsigned long)(trig_a_cnt - trig_a_base));
+		check("[9] trigger A: IRQs on plain CMD0 completion", trig_a_cnt > trig_a_base);
+
+		/* Trigger B: soft-reset magic + CMD0 (the original failing sequence),
+		 * now with the same completion verification. */
+		printf("M85:   trigger B: soft-reset magic + real CMD0 ...\n");
+		uint32_t trig_b_base = sdio_irq_count;
+		base[SDIO_REG_CMD] = SDIO_RESET_MAGIC;
+		base[SDIO_REG_CMD] = SDIO_CMD0;
+		int b_saw_busy = 0;
+		for (long i = 0; i < 2000000L; i++) {
+			if (base[SDIO_REG_CMD] & (1u << 14)) { b_saw_busy = 1; break; }
+		}
+		int b_cleared = 0;
+		for (long i = 0; i < 20000000L; i++) {
+			if (!(base[SDIO_REG_CMD] & (1u << 14))) { b_cleared = 1; break; }
+		}
+		printf("M85:   trigger B: CMD0 completed: %s\n",
+		       (b_saw_busy && b_cleared) ? "yes (busy 1->0)"
+		       : (b_saw_busy ? "NO (busy stuck)" : "swallowed (busy never set)"));
+		uint32_t trig_b_cnt = sdio_irq_count;
+		printf("M85:   trigger B: IRQ count %lu -> %lu (rose by %lu)\n",
+		       (unsigned long)trig_b_base, (unsigned long)trig_b_cnt,
+		       (unsigned long)(trig_b_cnt - trig_b_base));
+		check("[9] trigger B: IRQs on magic+CMD0", trig_b_cnt > trig_b_base);
+
+		/* Quiescence: once the controller is idle again the line must
+		 * stay quiet.  A rising count here would mean a stuck level or
+		 * an IRQ storm (e.g. suppression logic not holding). */
+		uint32_t q0 = sdio_irq_count;
+		for (long i = 0; i < 2000000L; i++)
+			(void)base[SDIO_REG_CMD];
+		int quiescent = (sdio_irq_count == q0);
+		printf("M85:   quiescent when idle: %s\n",
+		       quiescent ? "yes" : "NO (count still rising)");
+		check("[9] IRQ quiescent when idle", quiescent);
+	}
 
 	printf("M85: sdio_regs summary: %d/%d checks passed\n",
 	       checks_run - checks_failed, checks_run);

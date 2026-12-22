@@ -331,6 +331,14 @@ __attribute__((weak)) void SPI_TXOF_IRQHandler(void)
 {
   while(1);
 }
+__attribute__((weak)) void U85_IRQHandler(void)
+{
+  while(1);
+}
+__attribute__((weak)) void SDIO_IRQHandler(void)
+{
+  while(1);
+}
 
 
 //
@@ -454,7 +462,9 @@ __attribute__ ((section("vectors"))) = {
   (vect_t)SPI_RX_IRQHandler,
   (vect_t)SPI_TX_IRQHandler,
   (vect_t)SPI_RXOF_IRQHandler,
-  (vect_t)SPI_TXOF_IRQHandler
+  (vect_t)SPI_TXOF_IRQHandler,
+  (vect_t)U85_IRQHandler,    // IRQ 65: Ethos-U85 interrupt
+  (vect_t)SDIO_IRQHandler     // IRQ 66: SDIO controller interrupt
 };
 
 //

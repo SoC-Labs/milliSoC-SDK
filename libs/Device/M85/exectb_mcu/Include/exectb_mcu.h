@@ -98,8 +98,9 @@ typedef enum IRQn
   SPI_RX_IRQn                 = 61,     /*!< SPI RX interrupt                                   */
   SPI_TX_IRQn                 = 62,     /*!< SPI TX interrupt                                   */
   SPI_RXOF_IRQn               = 63,     /*!< SPI RX Overflow interrupt                          */
-  SPI_TXOF_IRQn               = 64      /*!< SPI TX OVerflow interrupt                          */
-
+  SPI_TXOF_IRQn               = 64,      /*!< SPI TX OVerflow interrupt                          */
+  U85_IRQn                    = 65,
+  SDIO_IRQn                   = 66
 /* Interrupts 10 .. 480 are left out */
 } IRQn_Type;
 
