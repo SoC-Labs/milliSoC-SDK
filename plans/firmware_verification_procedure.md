@@ -29,6 +29,7 @@ protocol checking, CDC/formal analysis, or FPGA timing sign-off.
 | FW-QSPI-001 | Read-only QSPI/XIP and warm-reset retention | P1 | [fw_qspi_001_flash_reads.md](fw_qspi_001_flash_reads.md) |
 | FW-PERIPH-001 | Peripheral function and interrupt checks | P1 | [fw_periph_001_peripherals.md](fw_periph_001_peripherals.md) |
 | FW-U85-001 | U85 configuration, memory, IRQ, and inference | P1 | [fw_u85_001_inference.md](fw_u85_001_inference.md) |
+| FW-LLM-001 | SLM demonstrator: SD card → DRAM → Ethos-U85 text generation | P1 | [fw_llm_001_slm_demonstrator.md](fw_llm_001_slm_demonstrator.md) |
 | FW-DEBUG-001 | Firmware debug targets and external DAP checks | P1 | [fw_debug_001_dap.md](fw_debug_001_dap.md) |
 | FW-STRESS-001 | Bounded concurrent-load and recovery | P2 | [fw_stress_001_concurrency.md](fw_stress_001_concurrency.md) |
 | FW-PERF-001 | Latency and throughput characterization | P2 | [fw_perf_001_characterization.md](fw_perf_001_characterization.md) |

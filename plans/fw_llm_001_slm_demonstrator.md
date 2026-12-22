@@ -1,0 +1,386 @@
+# FW-LLM-001 — Small language model demonstrator: SD card → DRAM → Ethos-U85
+
+> Development plan for the milliSoC SLM demonstrator. Hardware runs follow the
+> [global firmware verification procedure](./firmware_verification_procedure.md);
+> the U85 and DRAM data-path questions are cross-referenced to
+> [FW-U85-001](./fw_u85_001_inference.md) and [FW-MEM-003](./fw_mem_003_dram.md).
+
+| | |
+|---|---|
+| **Status** | Phase 0 in progress — 0.1 (U85↔DRAM) and 0.2 (SDIO write + DMA→DRAM) demonstrated on hardware, 22 Dec |
+| **Target** | milliSoC FPGA (M85 + R5 + Ethos-U85-128 @ 8 MHz), FAT32 SD card, external DDR4 at `0x9000_0000` |
+| **Last updated** | 2026-12-22 |
+
+**Purpose:** demonstrate autoregressive text generation from a quantised
+TinyStories-based language model running entirely on the milliSoC FPGA:
+the M85 handles application-level control (tokenisation, attention, sampling,
+UART I/O), the Ethos-U85 accelerates the dense matrix-multiply work, model
+weights / command streams / KV cache live in DRAM, and models are delivered
+from a FAT32 SD card through the already-verified SDIO + FatFs stack.
+QSPI flash remains firmware/boot only — it is not the model store.
+
+**Participants:** M85 (primary — all application logic); R5 idle stub initially,
+optional co-processor for attention later (stretch). **Priority:** P1
+(demonstrator; feeds FW-U85-001 and FW-MEM-003 evidence as a side effect).
+
+**Blocking prerequisites:** SDIO+FatFs read path verified end-to-end (done,
+22 Dec); SDIO write path (WRMULTI + controller DMA) verified on the
+`LGFIFO=15` bitstream (done, 22 Dec); DRAM controller working (dram_tests app
+exists — capacity must be confirmed); U85→DRAM bus reachability **demonstrated**
+22 Dec (`u85_tests`, Phase 0.1 gate PASSED).
+
+## 1. Current state (verified facts this plan builds on)
+
+* **SDIO/FatFs:** `apps/sdio_tests` passes fully (mount, root-dir enumeration,
+  open, read — 22 Dec) and `apps/sdio_dram` passes fully including the
+  WRMULTI + controller-DMA write (22 Dec). Current bitstream carries
+  `LGFIFO=15`: reads need ≥ 9, writes need more than 9 (minimum being swept).
+  Driver
+  `libs/Drivers/Source/sdiodrv.c`, glue `sdio_diskio.c`, FatFs R0.16 in
+  `libs/fatfs/`; wired into builds via the `APP_EXTRA_M_SRCS` Makefile block.
+  Effective SD clock on this 30 MHz system is ~7.5 MHz (divider codes were
+  calibrated for 100 MHz) — throughput must be measured, not assumed.
+* **SDIO DMA:** `sdio_regs` proved DMA_AW ≤ 32 and SRAM `0x3000_0000` is a
+  valid DMA target. Whether the SDIO DMA can address DRAM `0x9000_0000` is
+  **unverified** (Phase 0).
+* **DRAM:** `apps/dram_tests` (M85-owned stress test at `DRAM_BASE
+  0x9000_0000`) exists, committed 1447d78; usable capacity to be recorded in
+  the board profile per FW-MEM-003.
+* **U85:** 128-MAC array (`ACCEL_CONFIG=ethos-u85-128`), NPU clock 8 MHz on
+  the current FPGA → theoretical peak 128 MAC × 8 MHz = 1.024 GMAC/s
+  (2.048 GOPS). `models/millisoc_vela.ini` already declares `axi1_port=Dram`
+  in the system config; the memory mode still maps `const_mem_area=Axi1` for
+  the flash flow. U85→DRAM routing is the key unverified path (FW-U85-001:
+  "do not assume the U85 master is connected").
+* **Model pipeline:** `make model` → Vela raw → `tools/model_to_image.py` →
+  self-describing `MVL1` image (header + cmd + weights, CRC32, MAC count).
+  `apps/u85_model` runs it model-agnostically; test vectors are required per
+  model (`models/vectors/<MODEL>.h`) or the build fails.
+* **SLM prototype:** `models/w1_test.tflite` — single fully-connected int8
+  layer 288→768 (221,184 MACs/inference, deterministic seed-42 weights,
+  `models/create_w1_test.py`). **No test vectors yet**; this is the Phase 1/2
+  vehicle.
+* **TinyStories reference configs** (HF `config.json`, fetched 2026-12-22):
+  TinyStories-1M: hidden 64, 8 layers, 16 heads, vocab 50,257 (GPT-Neo BPE),
+  max_position 2048, local-attention window 256, gelu_new. TinyStories-33M:
+  hidden 768, 4 layers, same vocab. The embedding table alone is
+  50,257 × hidden params (≈3.2 MB int8 at hidden 64; ≈38.6 MB at 768) —
+  measure actual quantised sizes after export, do not trust the model-name labels.
+* **M85:** integer-MVE only, **no FPU** (`-mcpu=cortex-m85+nofp`), D-cache off
+  in current builds, 30 MHz system clock. UART RX exists (`UartGetc()` in
+  `libs/common/retarget/uart_stdout.c`) — interactive input is possible today.
+* **Shared SRAM size discrepancy** (headers 128 KiB vs `models/README.md`
+  64 KiB "on the current bitstream") must be resolved before the arena budget
+  is fixed (Phase 0.4; tracked by FW-MEM-001).
+
+## 2. Target architecture
+
+```text
+  SD card (FAT32)                DDR4 DRAM @ 0x9000_0000
+  +------------------+  f_read  +------------------------------------------+
+  | /models/*.img    | -------> | weights (int8) | NPU cmd streams | KV cache |
+  | vocab / merges    |  (M85)  | activations    | tokenizer tables          |
+  +------------------+          +--------------------------^-----------------+
+                                          U85 AXI master (Phase 0 gate)
+  SRAM @ 0x3000_0000 (shared)                 |
+  +----------------------------------+---------+
+  | NPU arena: feature maps / scratch  |  Vela command streams
+  +----------------------------------+
+       M85: tokenise, embedding lookup, LayerNorm, attention softmax,
+            GELU, residual adds, sampling, UART front-end
+       U85: dense matmul subgraphs — QKV/O projections, MLP FC layers, LM head
+       R5:  idle stub (stretch: attention co-processor via MHU)
+```
+
+**Division of labour and why:** Vela `--output-format raw` refuses graphs with
+CPU passthrough ops (see the `keyword_scrambled` note in `models/README.md`),
+and transformer control ops (LayerNorm, Softmax, GELU, embedding gather) are
+not NPU work. The graph is therefore partitioned at the attention boundaries:
+each dense/matmul-dense region becomes its own Vela-compiled subgraph whose
+command stream and weights sit in DRAM; the M85 runtime orchestrates them and
+performs everything else in integer arithmetic (M85 has no FPU).
+
+**Memory budget (TinyStories-1M, order-of-magnitude — measure after export):**
+
+| Item | Estimate | Location |
+|---|---|---|
+| Embedding / LM head | 50,257 × 64 ≈ 3.2 M params ≈ 3.2 MB int8 | DRAM |
+| Transformer layers (8 × ~49 K params) | ≈ 0.4 MB int8 | DRAM |
+| NPU command streams (all subgraphs) | KB-scale | DRAM |
+| KV cache | 2 × 8 layers × 64 × ctx bytes = 1 KiB per context token int8 → 2 MB @ 2048 ctx | DRAM |
+| Tokenizer tables (GPT-Neo BPE vocab + merges) | ~1–2 MB | DRAM |
+| NPU arena (feature maps / scratch) | Vela-reported; keep ≤ SRAM budget | SRAM `0x3000_0000` |
+| Per-token NPU matmul work | ≈ 3.6 M MACs/token (LM head dominates) → ~3.5 ms/token floor at 1.024 GMAC/s | — |
+| Per-token M85 attention work | ≈ 1 K × ctx MACs (window-256 local layers cap most of it) — likely the bottleneck at 30 MHz | — |
+
+A DRAM reservation layout (fixed offsets, size-checked at load time, fail loudly
+like the `u85_model` budget checks) is defined in Phase 4.1 and recorded in the
+board profile.
+
+## 3. Phases
+
+Each phase ends with its exit criteria met on hardware (or BLOCKED with the
+unmet prerequisite named — BLOCKED is not PASS). Hardware runs use the
+`TEST_ID=FW-LLM-001 CORE=M85 START/PASS` protocol from the verification
+procedure; logs land under `build/<app>/`.
+
+### Phase 0 — Prerequisites and platform verification (gating)
+
+1. **U85→DRAM reachability.** Vehicle decision (22 Dec): the rewritten
+   `apps/u85_tests` is the sectioned probe — `[0]` M85→U85 registers, `[1]`
+   M85 DRAM/SRAM baseline (attribution), `[2]` NPU SRAM→SRAM control copy,
+   `[3]` NPU↔DRAM reachability sweep (hand-built DMA stream; each attempt
+   soft-resets first because STATUS fault bits are read-only/sticky; classified
+   PASS / BUS_FAULT / TIMEOUT / DATA-MISMATCH, M85 verifies every transfer),
+   `[4]` bandwidth (gated on `[3]`). Two MEM_ATTR candidates are swept: the
+   known-good SRAM-port attr (0x0) and the EXT-port attr (0x4). If the U85 AXI
+   master cannot reach DRAM under either, this is an RTL change request —
+   propose the exact change and wait; do not edit the RTL project from this repo
+   (agent write boundary).
+2. **SDIO DMA → DRAM.** Test whether the SDIO controller's internal DMA can
+   target `0x9000_0000` (DMA_AW ≤ 32 suggests 32-bit addressing is plausible).
+   Fallback if not: CPU-driven `f_read` → memcpy loop (known-good path, just
+   slower). Record which mode is used.
+3. **SD read throughput.** Measure MB/s for multi-MB files, CPU mode and DMA
+   mode, at the effective ~7.5 MHz SD clock. This sets expectations for model
+   load time (a ~4 MB model should load in seconds, not minutes).
+4. **Shared SRAM capacity.** Resolve the 64 vs 128 KiB discrepancy against the
+   actual bitstream (FW-MEM-001) and fix the arena budget number used by this
+   plan and by `models/README.md`.
+5. **Vela sanity + op audit.** Compile `w1_test.tflite` with the current ini;
+   run `make model_report` (supported-ops report) and record which ops the U85
+   offloads for a dense graph. Confirm `ACCEL_CONFIG=ethos-u85-128` matches the
+   NPU `CONFIG` register (`0x44032028`).
+
+**Exit criteria:** U85→DRAM demonstrated (or RTL change requested and tracked);
+SD throughput numbers recorded; SRAM capacity settled; op-audit results in
+`build/models/`.
+
+**Status 0.1 (22 Dec): DEMONSTRATED.** `u85_tests` (rewritten as the sectioned
+probe) passes fully on hardware via `make run_hw TESTNAME=u85_tests` from Git
+Bash: `[0]` U85 ID 0x20007001 / soft reset OK; `[1]` M85 DRAM+SRAM readback OK;
+`[2]` NPU SRAM→SRAM copy OK; `[3]` NPU↔DRAM 0x90000000 verified both directions
+under both MEM_ATTR candidates, M85 data-verified; `[4]` ~115–130 MB/s small-copy
+DMA. Logs: `build/u85_tests/uart_M85.log`. Remaining Phase 0 items (0.2–0.5)
+still open.
+
+**Status 0.2 (22 Dec): DONE, with a new hardware finding.** New self-contained
+app `apps/sdio_dram` (`sdio_dram_M.c` + idle R5 stub; Makefile `APP_EXTRA_M_SRCS`
+shared with `sdio_tests`; added to `run_fpga_regression.sh`). It mounts the FAT32
+volume, creates its own 8 KiB test file (`SDIODRAM.TST`) from a patterned buffer,
+reads it back, verifies every byte, then unlinks it and verifies deletion — the card
+is left exactly as found. Results on hardware (LGFIFO=9 bitstream, 7.5 MHz SD
+clock):
+
+- **SDIO→DRAM read path: VALIDATED.** Section `[0]` reads 16 sectors from LBA 0
+  through the controller DMA into DRAM `0x90002000` and into shared SRAM
+  `0x30004000`: byte-for-byte identical (0/8192 differ), coherent boot-sector data
+  (`fab800108ed0bc00...`). The controller's internal DMA reaches DRAM for reads.
+- FAT32 mount OK (2 FATs, 8-sector clusters, 15 415 296 sectors ≈ 7.3 GiB card);
+  file create → read-back → verify → unlink all pass **when the single-block
+  write path is used**.
+- **NEW FINDING — the WRMULTI + controller-DMA *write* path hangs.** With the
+  driver default `SDMULTI=1`, the first `f_write` of a multi-sector file stalls:
+  `SDIO TIMEOUT: command busy expired`, `sd_cmd=0x04012319` (CMD25/WRMULTI,
+  DMA bit set, CMDEOKAY), busy `DMA:1` stuck forever, `sd_data=0x900`
+  (R1 "ready-for-data / state=transfer" — the card *accepted* CMD25 and is
+  waiting for data that never arrives). Identical for DRAM (`0x90000000`) and
+  SRAM (`0x30000000`) write sources, so it is **not** a source-region/address
+  issue. Read direction (DMA master *writes* to the bus) works; write direction
+  (DMA master *reads from* the bus) stalls — an asymmetry in the SDIO controller
+  DMA engine's bus-read leg. Forcing `SDMULTI=0` (single-block CMD24 writes,
+  CPU-PIO into the FIFO, no controller write-DMA) makes the whole test pass, with
+  the written data read back correct. `SDMULTI` is now a `-DSDIO_SDMULTI=` knob
+  in `sdiodrv.c` (default 1). Open question for hardware: is the WRMULTI write-DMA
+  leg expected to work on this bitstream (RTL check of the SDIO DMA master's
+  read channel), or is CPU-driven (single-block) loading the norm here?
+
+**RESOLVED (22 Dec, later the same day): the write hang was LGFIFO — 15 fixes
+it.** User rebuilt the milli bitstream with `.LGFIFO(15)` (from 9) and
+`make run_hw TESTNAME=sdio_dram` now passes **fully** — and a driver diagnostic
+print added to `sdio_init()` (unconditional; `SDIO driver: SDMULTI=1, HW
+LGFIFO=15, lgblk=9`, with LGFIFO/lgblk read back from the live PHY register)
+confirms the 8 KiB multi-sector write ran through the **true WRMULTI +
+controller-DMA path** (`SDMULTI=1`), not the PIO workaround: create → read-back
+byte-verify → unlink all green. Net: reads need `LGFIFO` ≥ 9; **writes need
+more than 9**; the `-DSDIO_SDMULTI=0` workaround is retired — default
+`SDMULTI=1` is the working configuration. The *mechanism* is deliberately left
+open (a static RTL trace predicted the write path is insulated from LGFIFO —
+MM2S FIFO depth is `2^(LGMAXBURST+1)` = 512 constant and write dma_len =
+min(9, LGFIFO) = 9 for both — yet hardware disagrees): the user will run a
+dedicated FPGA sweep of LGFIFO (9→15) on an SDIO-only build to find the true
+minimum before settling the tapeout value. Until then keep `.LGFIFO(15)` in the
+system RTL.
+
+### Phase 1 — SD → DRAM model-load pipeline
+
+1. **Generate `w1_test` vectors.** `tools/gen_test_vectors.py` against
+   `models/w1_test.tflite` → `models/vectors/w1_test.h` (unblocks the
+   Makefile's mandatory-vector rule; the deterministic seed-42 weights make
+   reference outputs stable).
+2. **New app `apps/slm_demo`** (`slm_demo_M.c` + idle R5 stub), reusing the
+   `sdio_tests` Makefile pattern: add an `APP_EXTRA_M_SRCS` block for
+   `sdiodrv.c`, `sdio_diskio.c`, `ff.c` and `-DSDIO_DEBUG=0`.
+3. **Loader:** mount FAT32 (`f_mount` with a real `FATFS` work area — not the
+   `f_mount(NULL,…)` unmount trap), open `/models/<name>`, stream the file in
+   chunks into the reserved DRAM window, verify the `MVL1` header + CRC32,
+   print sizes/offsets/throughput. Use the fixed read-loop pattern
+   (`ofs += br`) from the corrected `sdio_tests`.
+4. **Host-side card preparation:** documented procedure to FAT32-format a card
+   and copy model files (host PC); file naming convention recorded in
+   `models/README.md`.
+5. **Negative tests:** deliberately corrupted file → CRC FAIL reported cleanly;
+   missing file → error path, no hang.
+
+**Exit criteria:** any `MVL1` image loads SD→DRAM with CRC PASS across repeated
+runs; load throughput recorded; negative tests behave.
+
+### Phase 2 — Fully-connected model executes on the NPU from DRAM
+
+1. **Vela memory mode for DRAM weights.** Add a `[Memory_Mode.MilliSoC_Dram]`
+   section to `models/millisoc_vela.ini` (const/weights on the DRAM port,
+   arena/scratch on SRAM); select via the existing `VELA_MEMORY_MODE` make
+   variable. The system config already declares `axi1_port=Dram`.
+2. **Compile + run `w1_test`:** `make model MODEL=w1_test
+   VELA_MEMORY_MODE=MilliSoC_Dram`, then run it from the SD-loaded DRAM copy
+   with the weight region base mapped to `0x9000_0000+`; compare against the
+   Phase 1 vectors with the existing 2-LSB tolerance.
+3. **Benchmark:** MMAC/s and PMU cycles/MAC vs the SRAM-copy mode
+   (`MODEL_RUN_FROM_FLASH=0` path) to quantify the DRAM weight-streaming cost.
+4. **Scale probe (optional but recommended before the transformer):** build a
+   larger dense model (few hundred K params, e.g. 768→3072) and repeat, to
+   confirm sustained DRAM weight streaming does not collapse throughput.
+
+**Exit criteria:** NPU reads weights from DRAM correctly at measured
+throughput; the full memory architecture (SD→DRAM→U85) is proven with a real
+model. This closes the FW-U85-001 memory-route question for the DRAM path.
+
+### Phase 3 — TinyStories model preparation (host-side)
+
+1. **Choose the starter model:** TinyStories-1M (hidden 64, 8 layers — smallest
+   serious option; 33M is a Phase 5 stretch). Download from HF, record SHA-256
+   per the `models/README.md` convention.
+2. **Quantise:** full-integer int8 PTQ via the TFLite converter with a
+   representative dataset drawn from TinyStories training text; export the
+   `.tflite`; record sizes. (If a suitably licensed pre-quantised export
+   exists, evaluate it instead — record the decision.)
+3. **Partition spec:** from the Vela op audit, enumerate the CPU-side ops
+   (expected: LayerNorm, Softmax, GELU, embedding gather, residual adds) and
+   define the NPU subgraph boundaries (per-layer QKV/O projections, MLP
+   FC layers, LM head). Document as a versioned spec in `models/`.
+4. **Tokenizer data:** extract the GPT-Neo BPE vocab + merges files; write the
+   host-side reference encoder (Python) that Phase 4 cross-checks against.
+5. **Reference outputs:** run the quantised model on the host (LiteRT integer
+   kernels) for a fixed prompt set under greedy decoding; save expected token
+   streams as test vectors (`models/vectors/`) for regression.
+
+**Exit criteria:** quantised TFLite + partition spec + tokenizer data +
+reference vectors all versioned; host-side generation produces coherent
+TinyStories-style text (quality gate before any on-target work).
+
+### Phase 4 — M85 runtime and on-target generation
+
+1. **DRAM layout manager:** fixed-offset reservation for weights, per-subgraph
+   command streams, KV cache, activations, tokenizer tables; size checks at load
+   time that fail loudly (`Model image FAIL` style) rather than corrupting
+   neighbours.
+2. **Tokenizer in C:** byte-level BPE encode (vocab lookup + merges) with the
+   DRAM-resident tables; cross-check token-for-token against the Phase 3 Python
+   reference on a corpus.
+3. **Forward loop (greedy first):** per token — embedding lookup (M85) → per
+   layer: LayerNorm (M85) → QKV projection (NPU) → attention scores + integer
+   softmax (M85; honour the window-256 local layers) → O projection (NPU) →
+   residual (M85) → LayerNorm → MLP FC1/FC2 (NPU) → GELU (M85, fixed-point) →
+   residual → final LN → LM head (NPU) → argmax (M85). Synchronous `STATUS`
+   polling per subgraph to start (as `u85_model`); move to IRQ-driven dispatch
+   only if per-subgraph call overhead is proven to matter.
+4. **Sampling:** greedy/argmax first; temperature + top-k afterwards. Stop on
+   EOS (token 50256) or a max-tokens bound (every loop bounded — timeout is
+   FAIL).
+5. **UART interactive front-end:** M85 line editing over `UartGetc()` (echo,
+   backspace, Enter = generate); host bridge script `tools/llm_terminal.py`
+   (pyserial, COM3 @ 250000 baud) for a comfortable terminal experience.
+6. **Regression mode:** non-interactive run — fixed prompt file on the SD card →
+   generated text compared against the Phase 3 host reference (exact match under
+   greedy decoding); add to `tools/run_fpga_regression.sh`.
+
+**Exit criteria:** coherent text generated on hardware from a UART prompt;
+tokens/s recorded; regression mode PASS; interactive demo works end-to-end.
+
+### Phase 5 — Characterisation, demo polish, stretch goals
+
+1. **Performance table:** tokens/s vs context length; NPU PMU cycles/token and
+   effective MAC-array utilisation; M85-vs-NPU time split; DRAM bandwidth;
+   SD load time. Record in the board profile / README.
+2. **Demo polish:** boot banner, prompt UX, bounded generation, clean FAIL
+   paths.
+3. **Stretch — TinyStories-33M** (hidden 768): ≈38.6 MB int8 embedding alone;
+   confirm DRAM capacity first; M85 attention cost grows (head_dim 48);
+   evaluate the R5 attention co-processor over MHU (both MHU instances are
+   verified by `mhu_tests`) and enabling the M85 D-cache with proper
+   clean/invalidate maintenance for DRAM bandwidth.
+4. **Stretch:** beam search / sampling UX, multiple prompts, persistent
+   conversation (KV cache retention across prompts).
+
+## 4. Build and tooling changes (summary)
+
+* `apps/slm_demo/` (new app; M85 + R5 stub) + Makefile `APP_EXTRA_M_SRCS`
+  block mirroring `sdio_tests`.
+* `models/millisoc_vela.ini`: new `[Memory_Mode.MilliSoC_Dram]` section
+  (selected with the existing `VELA_MEMORY_MODE` variable — no Makefile change
+  needed for that).
+* `models/vectors/w1_test.h` (Phase 1), LLM partition spec + reference token
+  vectors (Phase 3).
+* `tools/gen_test_vectors.py` reuse; new `tools/llm_terminal.py`; host-side
+  quantisation/reference scripts under `models/` or `tools/`.
+* No QSPI flash layout change: models live on the SD card; `APPEND_MODEL`
+  stays available for the small test models.
+* No RTL edits from this repo. If Phase 0 finds a bus-routing gap, the fix is
+  proposed to the RTL project and applied only with explicit user permission
+  (agent write boundary).
+
+## 5. Risks and mitigations
+
+| Risk | Impact | Mitigation |
+|---|---|---|
+| U85 AXI master cannot reach DRAM | Whole plan blocked at Phase 0 | Phase 0 gate; RTL change request proposed, not applied; SRAM-copy fallback would cap model size at ~128 KiB — not viable for an LLM, so the RTL question must be answered early |
+| Vela op support worse than expected for the exported graph | More CPU-side ops, slower M85 path | Phase 0.5 op audit before committing to a partition; partition spec is versioned and revisitable |
+| M85 attention at 30 MHz, no FPU, D-cache off | Tokens/s dominated by M85 at long context | Integer softmax with lookup tables; window-256 local layers already bound most attention; short-context demo; stretch: R5 co-processor, D-cache on with maintenance |
+| int8 PTQ quality on a small model | Incoherent output | Representative-dataset PTQ; host-side quality gate (Phase 3) before on-target work; per-channel quantisation or higher-precision LM head as fallback |
+| SD throughput lower than expected | Long model load times | Measure in Phase 0.3; SDIO DMA→DRAM if routing allows; models are single-MB scale, seconds-scale loads are acceptable |
+| Per-token NPU subgraph call overhead (8 layers × several subgraphs) | Tokens/s ceiling | Measure first (Phase 4.3); consolidate subgraphs or batch layers if the command stream allows |
+| Shared SRAM capacity ambiguity (64 vs 128 KiB) | Arena overflow | Phase 0.4 resolves it against the bitstream before budgets are fixed |
+
+## 6. Open questions
+
+* ~~Does the U85 AXI master actually route to `0x9000_0000` on the current
+  bitstream, and at what bandwidth vs the SRAM port?~~ **ANSWERED (22 Dec,
+  FW-LLM-001 Phase 0.1, `u85_tests` on hardware): YES — both directions,
+  data-verified, under both MEM_ATTR candidates (SRAM-port 0x0 and EXT-port
+  0x4); ~115–130 MB/s wall for small-copy DMA (M85 DWT @ 30 MHz; overhead-
+  dominated at 128 KiB/pass, so treat as a floor, not a ceiling). The biggest
+  plan risk is retired: no RTL change needed for DRAM-resident weights.**
+  Follow-up: PMU cycle counts imply a ~30 MHz NPU/PMU clock, not the assumed
+  8 MHz — settle the real NPU clock before throughput maths (Phase 4.3).
+* ~~Can the SDIO internal DMA target DRAM, or is CPU-driven loading the norm?~~
+  **ANSWERED (22 Dec, FW-LLM-001 Phase 0.2, `apps/sdio_dram` on hardware):**
+  both directions work through the controller's internal DMA — reads (card→DRAM,
+  byte-exact vs an SRAM control read) and, on the `LGFIFO=15` bitstream, the
+  WRMULTI + controller-DMA write (DRAM→card, `SDMULTI=1`, 8 KiB
+  data-verified by read-back). The write path hung at `LGFIFO=9`; the minimum
+  LGFIFO for writes is being swept by the user. CPU-driven loading is not the
+  norm — it was only a bring-up workaround, now retired. For the demo's model
+  *load* (SD→DRAM) the read path is what matters and it works.
+* What is the real usable DRAM capacity on the board profile? (FW-MEM-003)
+* Will Vela accept the exported TinyStories graph per-subgraph, and which ops
+  fall back to CPU? (Phase 0.5 / Phase 3.3)
+* TinyStories-1M vs 33M as the public demo headline — decide after Phase 5
+  characterisation.
+
+## 7. Out of scope (for this plan)
+
+* QSPI-based model storage (flash stays firmware/boot-only).
+* M85 FPU work (the configuration is integer-MVE-only; `fpu_tests` was removed
+  as obsolete).
+* Fine-tuning / training on target; speculative decoding; multi-user serving.
+* R5 attention offload (stretch only, Phase 5).

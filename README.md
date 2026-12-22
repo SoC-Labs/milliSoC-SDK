@@ -83,7 +83,10 @@ Notes:
   instantiation): the controller deliberately clamps the software-programmed
   block length to it, so a FIFO smaller than one sector (512 B, i.e.
   `LGFIFO` < 9) truncates every block read and breaks the controller's CRC
-  framing. The RTL project now carries `LGFIFO=9`; see
+  framing. Reads need `LGFIFO` ≥ 9; the multi-block *write* path (WRMULTI +
+  controller DMA) additionally needs more headroom — it hung at `LGFIFO=9` and
+  passes at `LGFIFO=15`. The RTL project currently carries `LGFIFO=15`; the
+  minimum viable value for writes is being determined by a sweep. See
   [Active issues](#active-issues-and-workarounds).
 
 The memory addresses and source-derived capacities are defined by
@@ -271,6 +274,7 @@ stay below `MODEL_FLASH_BASE` (`0x008000`) if you want to append a model to it.
 | `debug_access` | FW-DEBUG-001: M85/R5 APBIC ID probes, an M85 shared-SRAM signature for external DAP AP1 reads, and an M85 ITM trace window. External DAP access and physical trace capture still require board-side evidence. |
 | `dma_tests` | FW-DMA-001: R5 channels 0–1 and M85 channels 2–3; aligned local-memory transfers across cache-line and burst boundaries, completion/error IRQs, status checks, and destination readback. Invalid-address and abort cases are excluded until a safe board recovery path is documented. |
 | `sdio_tests` | M85-only FAT32 SD-card bring-up: mounts the card through the ported SoC Labs SDIO driver + FatFs R0.16, enumerates the root directory, reads a file and checksums it. The R5 side is an idle stub. Requires a bitstream whose SDIO RX FIFO holds at least one sector (`LGFIFO` ≥ 9). Passes fully on the current bitstream; part of the regression script. |
+| `sdio_dram` | M85-only FW-LLM-001 Phase 0.2 probe: reads 16 sectors through the SDIO controller DMA into DRAM (`0x9000_0000`) and shared SRAM and compares them, then mounts FAT32, writes an 8 KiB test file through the WRMULTI + controller-DMA path (`SDMULTI=1`), reads it back byte-verified and unlinks it. The R5 side is an idle stub. Passes fully on the current (`LGFIFO=15`) bitstream; part of the regression script. |
 | `sdio_regs` | Raw register probe for the SDIO controller at `0x4400_2000`: scans all registers, discovers the PHY writable mask, exercises the FIFO A/B loopback and checks the SDIO-internal DMA address width. Diagnostic companion to `sdio_tests`. |
 | `dram_tests` | M85-owned DDR4 stress test against external DRAM at `0x9000_0000` (the address is defined locally in the app, not in the memory-map headers). |
 | `bus_access` | Placeholder: prints a banner only. |
@@ -365,9 +369,13 @@ FPGA builds:
   controller clamps the software-programmed block length to its `LGFIFO`
   parameter. The earlier bitstream used `LGFIFO=7` (128-byte FIFO), which
   truncated every block read to 128 bytes and broke the controller's CRC
-  framing. The RTL project now sets `LGFIFO=9` (exactly one 512-byte sector);
-  that build is verified on hardware — mount, directory enumeration and file
-  open all pass. Keep `LGFIFO` ≥ 9 in any future RTL change.
+  framing; `LGFIFO=9` (one 512-byte sector) fixed reads, but the multi-block
+  *write* path (WRMULTI + controller DMA) still hung at that value. The RTL
+  project now sets `LGFIFO=15` (the reference default); on that build the read
+  and write paths both pass fully (`sdio_tests`, `sdio_dram`, 22 Dec). Keep
+  `LGFIFO` ≥ 9 for reads; the minimum value that supports writes is being
+  determined by a dedicated sweep — do not tune it down for tapeout silicon
+  without re-running `sdio_dram`.
 * **NPU and the QSPI XiP window:** The Ethos-U85 lacks AXI access to the QSPI
   XiP window at `0x60000000`, so `u85_model` copies the model into SRAM before
   launching (`MODEL_RUN_FROM_FLASH=0`). Direct-from-flash mode requires RTL changes.

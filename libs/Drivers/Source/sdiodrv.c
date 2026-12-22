@@ -256,7 +256,12 @@ static	const	int	SDEXTDMA=1;
 // commands will be used.  Set to 1 to use these commands, 0 otherwise.
 // SDMULTI *must* be set to use the internal DMA, otherwise only block level
 // commands will be issued.
-static	const int	SDMULTI = 1;
+// milliSoC bring-up knob: override with -DSDIO_SDMULTI=0 to force the
+// single-block (CMD24/CMD17) path and isolate the WRMULTI+DMA write leg.
+#ifndef SDIO_SDMULTI
+#define SDIO_SDMULTI 1
+#endif
+static	const int	SDMULTI = SDIO_SDMULTI;
 // }}}
 // }}}
 
@@ -2273,6 +2278,16 @@ SDIODRV *sdio_init(SDIO *dev) {
 	dv->d_dev->sd_cmd = SDIO_RESET | SDIO_REMOVED;
 
 	dv->d_dev->sd_phy = SPEED_SLOW | SECTOR_512B | (16u << 16);
+
+	// Bring-up diagnostic (22 Dec): SDMULTI selects the multi-block write path
+	// (1 = WRMULTI + controller-DMA, 0 = single-block CPU-PIO).  LGFIFO/lgblk are
+	// read back from the live PHY register ([31:28] / [27:24]) to confirm what the
+	// loaded bitstream actually carries -- printed unconditionally, not behind SDDEBUG.
+	txstr("SDIO driver: SDMULTI="); txdecimal(SDMULTI);
+	txstr(", HW LGFIFO="); txdecimal((int)((dv->d_dev->sd_phy >> 28) & 0xf));
+	txstr(", lgblk=");     txdecimal((int)((dv->d_dev->sd_phy >> 24) & 0xf));
+	txstr("\n");
+
 	if (SDIO_HWRESET & dv->d_dev->sd_cmd) {
 		// Release the device from reset
 		dv->d_dev->sd_cmd = SDIO_NULLCMD | SDIO_REMOVED;

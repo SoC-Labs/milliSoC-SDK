@@ -31,6 +31,7 @@ supported_apps=(
     mhu_tests
     sram_tests
     sdio_tests
+    sdio_dram
     timer_tests
     u85_tests
     u85_control
@@ -46,6 +47,7 @@ default_apps=(
     mhu_tests
     sram_tests
     sdio_tests
+    sdio_dram
     timer_tests
     u85_tests
     u85_control
