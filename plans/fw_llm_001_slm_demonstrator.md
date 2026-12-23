@@ -7,7 +7,7 @@
 
 | | |
 |---|---|
-| **Status** | Phase 0 in progress — 0.1 (U85↔DRAM) and 0.2 (SDIO write + DMA→DRAM) demonstrated on hardware, 22 Dec |
+| **Status** | Phase 0 complete — 0.1 (U85↔DRAM), 0.2 (SDIO write + DMA→DRAM), 0.3 (SD throughput), 0.4 (SRAM capacity) and 0.5 (Vela op audit) all done on 22 Dec; Phase 1 next |
 | **Target** | milliSoC FPGA (M85 + R5 + Ethos-U85-128 @ 8 MHz), FAT32 SD card, external DDR4 at `0x9000_0000` |
 | **Last updated** | 2026-12-22 |
 
@@ -32,9 +32,12 @@ exists — capacity must be confirmed); U85→DRAM bus reachability **demonstrat
 ## 1. Current state (verified facts this plan builds on)
 
 * **SDIO/FatFs:** `apps/sdio_tests` passes fully (mount, root-dir enumeration,
-  open, read — 22 Dec) and `apps/sdio_dram` passes fully including the
-  WRMULTI + controller-DMA write (22 Dec). Current bitstream carries
-  `LGFIFO=15`: reads need ≥ 9, writes need more than 9 (minimum being swept).
+  open, read — 22 Dec); `apps/sdio_dram` passes fully including the
+  WRMULTI + controller-DMA write (22 Dec); `apps/sdio_perf` measured sustained
+  throughput on 22 Dec: write 1.062 MB/s, read CPU-mode 0.776 MB/s, read
+  DMA-mode 1.620 MB/s — a 4 MiB model loads in ~2.6 s. Current bitstream
+  carries `LGFIFO=15`: reads need ≥ 9, writes need more than 9 (minimum being
+  swept).
   Driver
   `libs/Drivers/Source/sdiodrv.c`, glue `sdio_diskio.c`, FatFs R0.16 in
   `libs/fatfs/`; wired into builds via the `APP_EXTRA_M_SRCS` Makefile block.
@@ -211,6 +214,73 @@ min(9, LGFIFO) = 9 for both — yet hardware disagrees): the user will run a
 dedicated FPGA sweep of LGFIFO (9→15) on an SDIO-only build to find the true
 minimum before settling the tapeout value. Until then keep `.LGFIFO(15)` in the
 system RTL.
+
+**Status 0.3 (22 Dec): DONE — throughput measured on hardware.** New app
+`apps/sdio_perf` (M85 + idle R5 stub) writes and reads a 4 MiB FAT32 file
+(8192 sectors, 32 KiB f_read/f_write chunks, pattern data verified byte-exact
+on every read; the file is unlinked at the end, card left as found). Timed with
+the M85 DWT counter @ 30 MHz, brackets only the FatFs calls (verification runs
+outside the timed region). Results (4 MiB = 4 194 304 B):
+
+| Path | Cycles | Time | Rate |
+|---|---|---|---|
+| write, WRMULTI + controller DMA (`SDMULTI=1`) | 118 399 877 | 3.95 s | **1.062 MB/s** |
+| read, CPU mode (`SDMULTI=0`, CMD17/block) | 162 083 797 | 5.40 s | **0.776 MB/s** |
+| read, DMA mode (`SDMULTI=1`, CMD18 + controller DMA) | 77 654 084 | 2.59 s | **1.620 MB/s** |
+
+**The Phase 0.3 expectation is met: a ~4 MB model loads in seconds, not
+minutes** (2.6 s read, DMA mode). DMA mode is 2.1x the CPU-mode rate; the
+write path runs at 66% of the DMA read rate. Driver changes needed: `SDMULTI`
+is now a runtime-writable global (extern in `sdiodrv.h`) so one run can A/B the
+two read paths, plus an `sdio_bus_width_bits` bookkeeping global.
+
+**Observation to settle (not blocking):** the DMA-read rate of 1.620 MB/s on
+the bus the driver configures as 1-bit (`PYNQ_SDIO_ENABLE_4BIT=0` default)
+implies a wire rate of ~13 Mbit/s — i.e. an SD clock of ~13 MHz or a genuinely
+4-bit bus. That contradicts the "~7.5 MHz effective SD clock" figure recorded
+earlier (a hand trace of `sdckgen.v` for code 0x02 gave yet another answer,
+which shows hand-tracing that counter is unreliable — the same trap as the
+"50MHz PHY" fiction). Settle with a scope on SDCLK or an RTL readback of the
+actual divider; until then, treat the measured MB/s as the ground truth for
+model-load planning and do not derive clocks from it.
+
+**Status 0.4 (22 Dec): DONE — shared SRAM is 128 KiB, hardware-verified.**
+The question was 64 vs 128 KiB (`models/README.md` said 64; both
+`sys_memory_map.h` headers say `SHARED_SRAM_SIZE 0x20000`). The RTL agrees
+with the headers: `millisoc_sram_wrapper.sv` instantiates
+`SRAM #(.ADDR_WIDTH(17))` → 2^17 = 128 KiB (8 byte-lane `spram`s of 2^14 B
+each) behind a 20-bit (1 MiB) controller window whose top three address bits
+are dropped. `apps/sram_tests` gained a capacity probe (full-region
+address-pattern test + an alias probe writing sentinels at
+`SRAM_BASE + k*128 KiB`, k=1..7) and the run confirms: all 128 KiB
+independently addressable, every probe aliases the base → **wrap is exactly
+128 KiB; usable shared SRAM = 128 KiB on the current bitstream**.
+`models/README.md` corrected. Side effects: `sram_tests` now has a HardFault
+trap (a non-decoded probe window localises instead of hanging silently), and
+the `u85_model` budget (32 KiB image window + 16 KiB arena = 48 KiB) still
+fits with ~80 KiB spare — re-budget only if a bigger model ever needs it.
+
+**Status 0.5 (22 Dec): DONE — Vela op audit on `w1_test`, vectors generated,
+CONFIG register confirmed.** `make model MODEL=w1_test` compiles clean with
+Vela 5.2.0 / `ethos-u85-128`: **CPU operators = 0, NPU operators = 1 (100 %
+offloaded)**, 221,184 MACs/inference, weights 209,376 B on the Axi1→DRAM
+region, arena ~1 KiB, command stream 300 B, packed image 209,824 B. The
+hardware CONFIG register readback (`u85_tests` section [0]: `0x20000117`)
+decodes — with the field layout confirmed against Vela/Regor's own
+`ConfigRegister()` (`macs_per_cc = IntLog2(_macs)`) — to `macs_per_cc` field
+[3:0] = 7 → 2⁷ = **128 MACs/cc**, cmd_stream_version [7:4] = 1, product bit
+29 set: the FPGA NPU is exactly an Ethos-U85-128, matching
+`ACCEL_CONFIG=ethos-u85-128`. `tools/gen_test_vectors.py` produced
+`models/vectors/w1_test.h` (6 × 288 int8 in / 768 int8 out, tolerance 2
+LSB; needed `pip install ai-edge-litert` in the Git Bash Python), which
+unblocks `TESTNAME=u85_model MODEL=w1_test` — it builds, and the on-hardware
+run confirms the whole pipeline up to the copy window: U85 ID PASS, MVL1
+header parsed, CRC32 PASS, I/O sizes match the vectors, then the clean,
+expected `Model image FAIL (209824 bytes does not fit below 0x8000)`
+rejection. **w1_test inference itself is Phase 1 work**: 209,824 B exceeds
+the 32 KiB copy window and even the whole 128 KiB shared SRAM (0.4), so it
+needs DRAM weight placement (Phase 1 loader) or `MODEL_RUN_FROM_FLASH=1`
+(blocked on the U85-from-flash RTL fix).
 
 ### Phase 1 — SD → DRAM model-load pipeline
 

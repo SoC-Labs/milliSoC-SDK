@@ -37,9 +37,11 @@ Notes:
   yielding 16,384 words (128 KiB) under the AXI byte-address convention.
   Consequently, the RTL-derived physical range is
   `0x3000_0000`–`0x3001_FFFF`, and the rest of the decoded window is expected
-  to alias it at 128 KiB intervals. This is derived from source, not measured
-  on the FPGA; confirm the SIE300 address convention, synthesized depth and
-  programmed bitstream before using boundary or alias addresses.
+  to alias it at 128 KiB intervals. **Confirmed on the FPGA (22 Dec):**
+  `sram_tests` now runs a full-region address-pattern test (all 128 KiB
+  independently addressable) plus an alias probe (sentinels at
+  `SRAM_BASE + k*128 KiB`, k=1..7, all land on the base) — usable shared SRAM
+  is 128 KiB, wrapping exactly at 128 KiB, on the current bitstream.
 * The M85 ITCM occupies `0x0000_0000`–`0x0000_FFFF` and the M85 DTCM occupies
   `0x2000_0000`–`0x2000_FFFF` (both 64 KiB). The linker scripts reserve stack
   and heap space inside the DTCM region.
@@ -275,6 +277,7 @@ stay below `MODEL_FLASH_BASE` (`0x008000`) if you want to append a model to it.
 | `dma_tests` | FW-DMA-001: R5 channels 0–1 and M85 channels 2–3; aligned local-memory transfers across cache-line and burst boundaries, completion/error IRQs, status checks, and destination readback. Invalid-address and abort cases are excluded until a safe board recovery path is documented. |
 | `sdio_tests` | M85-only FAT32 SD-card bring-up: mounts the card through the ported SoC Labs SDIO driver + FatFs R0.16, enumerates the root directory, reads a file and checksums it. The R5 side is an idle stub. Requires a bitstream whose SDIO RX FIFO holds at least one sector (`LGFIFO` ≥ 9). Passes fully on the current bitstream; part of the regression script. |
 | `sdio_dram` | M85-only FW-LLM-001 Phase 0.2 probe: reads 16 sectors through the SDIO controller DMA into DRAM (`0x9000_0000`) and shared SRAM and compares them, then mounts FAT32, writes an 8 KiB test file through the WRMULTI + controller-DMA path (`SDMULTI=1`), reads it back byte-verified and unlinks it. The R5 side is an idle stub. Passes fully on the current (`LGFIFO=15`) bitstream; part of the regression script. |
+| `sdio_perf` | M85-only FW-LLM-001 Phase 0.3 throughput benchmark: writes and reads a 4 MiB FAT32 file with a position-dependent pattern (byte-exact verified), timing the FatFs calls with the M85 DWT counter in both driver read modes (CPU CMD17 vs multi-block DMA). Reports MB/s for write, CPU-mode read and DMA-mode read; unlinks the file at the end. Passes fully on the current bitstream; part of the regression script. |
 | `sdio_regs` | Raw register probe for the SDIO controller at `0x4400_2000`: scans all registers, discovers the PHY writable mask, exercises the FIFO A/B loopback and checks the SDIO-internal DMA address width. Diagnostic companion to `sdio_tests`. |
 | `dram_tests` | M85-owned DDR4 stress test against external DRAM at `0x9000_0000` (the address is defined locally in the app, not in the memory-map headers). |
 | `bus_access` | Placeholder: prints a banner only. |

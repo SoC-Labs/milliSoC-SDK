@@ -256,12 +256,21 @@ static	const	int	SDEXTDMA=1;
 // commands will be used.  Set to 1 to use these commands, 0 otherwise.
 // SDMULTI *must* be set to use the internal DMA, otherwise only block level
 // commands will be issued.
-// milliSoC bring-up knob: override with -DSDIO_SDMULTI=0 to force the
-// single-block (CMD24/CMD17) path and isolate the WRMULTI+DMA write leg.
+// milliSoC bring-up knob: override the build-time default with -DSDIO_SDMULTI=0
+// to force the single-block (CMD24/CMD17) path and isolate the WRMULTI+DMA
+// write leg.  The variable itself is runtime-writable (declared extern in
+// sdiodrv.h) so an app can A/B the CPU-PIO and multi-block+DMA paths in a
+// single run -- e.g. apps/sdio_perf (FW-LLM-001 Phase 0.3) toggles it between
+// the read benchmarks.
 #ifndef SDIO_SDMULTI
 #define SDIO_SDMULTI 1
 #endif
-static	const int	SDMULTI = SDIO_SDMULTI;
+int	SDMULTI = SDIO_SDMULTI;
+
+// Effective data-bus width in bits, recorded during sdio_init(): 1 normally,
+// 4 once ACMD6 succeeds (PYNQ_SDIO_ENABLE_4BIT build knob + SCR support).
+// Read by apps for throughput bookkeeping (FW-LLM-001 Phase 0.3).
+int	sdio_bus_width_bits = 1;
 // }}}
 // }}}
 
@@ -2773,6 +2782,7 @@ SDIODRV *sdio_init(SDIO *dev) {
 				if (sdio_set_bus_width(dv, 2) == RES_OK) {
 					dv->d_dev->sd_phy |= SDPHY_W4;
 					pynq_4bit_enabled = 1;
+					sdio_bus_width_bits = 4;
 					if (SDDEBUG) txstr("4b Width set\n");
 				} else if (SDDEBUG)
 					txstr("4b Width set failed; staying in 1-bit mode\n");

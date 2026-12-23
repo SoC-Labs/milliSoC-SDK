@@ -68,6 +68,16 @@ extern	int	sdio_write(struct SDIODRV_S *dev, const unsigned sector, const unsign
 extern	int	sdio_read(struct SDIODRV_S *dev, const unsigned sector, const unsigned count, char *buf);
 extern	int	sdio_ioctl(struct SDIODRV_S *dev, char cmd, char *buf);
 
+// Runtime-writable build-time knobs (see sdiodrv.c):
+//   SDMULTI            -- 1 = multi-block CMD18/CMD25 + controller DMA,
+//                         0 = per-block CMD17/CMD24 (CPU-PIO).  Initialised
+//                         from -DSDIO_SDMULTI (default 1); apps may write it
+//                         directly to A/B the two paths in one run.
+//   sdio_bus_width_bits -- effective SD data-bus width (1 or 4), recorded by
+//                         sdio_init() once the card is enumerated.
+extern	int	SDMULTI;
+extern	int	sdio_bus_width_bits;
+
 // Optional read-path profiling counters (built with -DSDIO_PROFILE=1, see sdiodrv.c).
 #include <stdint.h>
 struct sdio_prof_s {

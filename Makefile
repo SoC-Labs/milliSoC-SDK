@@ -143,14 +143,14 @@ endif
 # unchanged.  Each source <name>.c produces build/<app>/extra_<name>.o via
 # the pattern rule below (found through the vpath directive).
 #
-# sdio_tests and sdio_dram pull in the ported SoC Labs SDIO driver, the FatFs
-# disk glue and FatFs itself.  Only the M85 can reach the SDIO controller
-# (0x44002000), so the R5 side of the app is an idle stub.  SDIO_DEBUG=0 keeps
-# the driver's per-command debug output OFF the UART (the design works as of
-# 22 Dec with the LGFIFO=15 bitstream; reads need LGFIFO>=9, the WRMULTI write
-# path needs more than 9 — see AGENTS.md); flip to 1 if you need bring-up
-# traces again.
-ifneq ($(filter sdio_tests sdio_dram,$(TESTNAME)),)
+# sdio_tests, sdio_dram and sdio_perf pull in the ported SoC Labs SDIO driver,
+# the FatFs disk glue and FatFs itself.  Only the M85 can reach the SDIO
+# controller (0x44002000), so the R5 side of the app is an idle stub.
+# SDIO_DEBUG=0 keeps the driver's per-command debug output OFF the UART (the
+# design works as of 22 Dec with the LGFIFO=15 bitstream; reads need
+# LGFIFO>=9, the WRMULTI write path needs more than 9 — see AGENTS.md); flip
+# to 1 if you need bring-up traces again.
+ifneq ($(filter sdio_tests sdio_dram sdio_perf,$(TESTNAME)),)
   APP_EXTRA_M_SRCS = $(SOFTWARE_DIR)/libs/Drivers/Source/sdiodrv.c \
 		     $(SOFTWARE_DIR)/libs/Drivers/Source/sdio_diskio.c \
 		     $(SOFTWARE_DIR)/libs/fatfs/ff.c

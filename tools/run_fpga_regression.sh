@@ -32,6 +32,7 @@ supported_apps=(
     sram_tests
     sdio_tests
     sdio_dram
+    sdio_perf
     timer_tests
     u85_tests
     u85_control
@@ -48,6 +49,7 @@ default_apps=(
     sram_tests
     sdio_tests
     sdio_dram
+    sdio_perf
     timer_tests
     u85_tests
     u85_control

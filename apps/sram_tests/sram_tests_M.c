@@ -56,6 +56,104 @@ sram_test_result_t sram_test(
 #define TEST_SIZE 0x1000
 #define TEST_OFFSET 0x1000
 
+/* Diagnostic fault trap: an M85 access to a window the bitstream does not
+ * decode raises a BusFault and would otherwise hang silently.  The alias
+ * probe below writes at SRAM_BASE + k*SHARED_SRAM_SIZE; if the fabric decode
+ * is narrower than expected, this prints the fault status instead of locking
+ * up, localising the hole to the exact probe. */
+__attribute__((used)) void HardFault_Handler(void)
+{
+    printf("M85: HARD FAULT CFSR=0x%08lx HFSR=0x%08lx BFAR=0x%08lx "
+           "MMAR=0x%08lx\n",
+           (unsigned long)SCB->CFSR, (unsigned long)SCB->HFSR,
+           (unsigned long)SCB->BFAR, (unsigned long)SCB->MMFAR);
+    while (1) {
+        __asm volatile("WFI");
+    }
+}
+
+/*
+ * FW-LLM-001 Phase 0.4: resolve the shared-SRAM capacity question against the
+ * loaded bitstream.  models/README.md claimed 64 KiB; both sys_memory_map.h
+ * headers say SHARED_SRAM_SIZE = 0x20000 (128 KiB); the RTL
+ * (millisoc_sram_wrapper.sv) instantiates SRAM #(.ADDR_WIDTH(17)) -> 2^17 =
+ * 128 KiB of real storage behind a 20-bit (1 MiB) controller window whose top
+ * three address bits are dropped (alias at 128 KiB).  This probe verifies that
+ * on hardware:
+ *
+ *   A) Address-dependent pattern test across the full SHARED_SRAM_SIZE.  Any
+ *      mirror/wrap below 128 KiB appears as a mismatch, so PASS proves every
+ *      byte of the declared region is independently addressable.
+ *   B) Empirical alias probe: write a unique sentinel at
+ *      SRAM_BASE + k*SHARED_SRAM_SIZE (k = 1..7, the 1 MiB window) and watch
+ *      SRAM_BASE+0.  The first k whose sentinel lands at the base measures the
+ *      wrap (k*128 KiB).  Each write is printed before the access, so a bus
+ *      fault or hang localises to the exact probe offset.
+ */
+static void sram_capacity_probe(void)
+{
+    volatile uint32_t *mem = (volatile uint32_t *)SRAM_BASE;
+    size_t words = SHARED_SRAM_SIZE / sizeof(uint32_t);
+
+    /* A: full declared region, address-dependent pattern */
+    sram_test_result_t result = sram_address_pattern_test(mem, words);
+
+    if (result.status != SRAM_TEST_PASS) {
+        printf("M85: [capacity] %lu KiB address-pattern test ... FAIL "
+               "(phase=%s, addr=0x%08lx, expected=0x%08lx, "
+               "actual=0x%08lx)\n",
+               (unsigned long)(SHARED_SRAM_SIZE >> 10),
+               result.phase, (unsigned long)result.fail_address,
+               (unsigned long)result.expected,
+               (unsigned long)result.actual);
+        return;
+    }
+    printf("M85: [capacity] %lu KiB address-pattern test ... PASS "
+           "(every byte independently addressable)\n",
+           (unsigned long)(SHARED_SRAM_SIZE >> 10));
+
+    /* B: empirical alias probe */
+    volatile uint32_t *base0 = (volatile uint32_t *)SRAM_BASE;
+    int first_alias_k = 0;
+
+    for (unsigned k = 1; k <= 7; k++) {
+        uintptr_t probe_addr =
+            SRAM_BASE + (uintptr_t)k * SHARED_SRAM_SIZE;
+        uint32_t sentinel = 0xC0DE0000u | k;
+
+        printf("M85: [alias] writing 0x%08lx to 0x%08lx ... ",
+               (unsigned long)sentinel, (unsigned long)probe_addr);
+
+        volatile uint32_t *probe = (volatile uint32_t *)probe_addr;
+
+        *probe = sentinel;
+        sram_test_barrier();
+
+        uint32_t got = *base0;
+
+        if (got == sentinel) {
+            printf("-> ALIASES SRAM_BASE+0\n");
+            if (first_alias_k == 0)
+                first_alias_k = (int)k;
+        } else {
+            printf("-> independent (SRAM_BASE+0 = 0x%08lx)\n",
+                   (unsigned long)got);
+        }
+    }
+
+    if (first_alias_k != 0) {
+        printf("M85: [capacity] SUMMARY: wrap at %lu KiB (first aliasing "
+               "probe k=%d); usable shared SRAM = %lu KiB, matching "
+               "SHARED_SRAM_SIZE\n",
+               (unsigned long)(first_alias_k * (SHARED_SRAM_SIZE >> 10)),
+               first_alias_k,
+               (unsigned long)(SHARED_SRAM_SIZE >> 10));
+    } else {
+        printf("M85: [capacity] SUMMARY: no alias at any probe (k=1..7); "
+               "SRAM appears >= 1 MiB - investigate\n");
+    }
+}
+
 int main(){
     UartStdOutInit();
 
@@ -77,6 +175,8 @@ int main(){
         printf("Actual:   0x%08lx\n",
                (unsigned long)result.actual);
     }
+
+    sram_capacity_probe();
 
     UartEndSimulation();
 }
