@@ -30,9 +30,10 @@ image header) and U85 PMU cycles. `GOPS` uses the common convention of two
 operations per MAC. Effective MAC-array utilization compares measured
 MACs/cycle against the configured 128-MAC array's theoretical
 one-MAC-per-unit-per-cycle peak; it is an inferred workload utilization, not a
-hardware activity-counter reading. The absolute throughput assumes an 8 MHz NPU
-clock, matching the current FPGA configuration. Change `MODEL_NPU_CLOCK_HZ` and
-`MODEL_HOST_CLOCK_HZ` in `u85_model_M.c` if the bitstream clocks differ.
+hardware activity-counter reading. The absolute throughput assumes a 30 MHz NPU
+clock (= the system clock on the current FPGA, settled 23 Dec). Change
+`MODEL_NPU_CLOCK_HZ` and `MODEL_HOST_CLOCK_HZ` in `u85_model_M.c` if the
+bitstream clocks differ.
 
 ## Build
 
@@ -250,6 +251,10 @@ M85 benchmark wall time: 99973.750 us at 8 MHz, 2.520 MMAC/s
 Model run PASS
 ```
 
+(The clock figures above were printed by an older build whose clock defaults
+were the previous 8 MHz bitstream's; on the current 30 MHz bitstream the same
+runs print `at 30 MHz` and the throughput lines scale accordingly.)
+
 With `MODEL=micro_speech_int8` the model line, the arena size and the vector
 lines change; the shape of the report does not:
 
@@ -269,7 +274,7 @@ Model compute: 176008 MAC/inference, 600 inferences, 105604800 MACs total
 The sine numbers above are representative FPGA measurements, not guaranteed
 constants. Its 280 MACs per inference are tiny compared with the 128-unit
 array, and command setup and synchronization also cost cycles, so it does not
-approach the theoretical peak (2.048 GOPS at 8 MHz with 128 MACs). The
+approach the theoretical peak (7.68 GOPS at 30 MHz with 128 MACs). The
 keyword-spotting model has 630× the MACs and will report a much higher
 utilisation.
 

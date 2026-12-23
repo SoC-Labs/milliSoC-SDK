@@ -56,13 +56,14 @@
  * PMU/DWT cycle ratio; a mismatch is reported as a warning.
  *
  * Defaults match the current FPGA bitstream, where the M85 and the U85 share
- * an ~8 MHz clock. Override both for silicon or a different bitstream.
+ * the 30 MHz system clock (NPU clock = system clock, settled 23 Dec).
+ * Override both for silicon or a different bitstream.
  */
 #ifndef U85_NPU_CLOCK_HZ
-#define U85_NPU_CLOCK_HZ        8000000UL
+#define U85_NPU_CLOCK_HZ        30000000UL
 #endif
 #ifndef U85_HOST_CLOCK_HZ
-#define U85_HOST_CLOCK_HZ       8000000UL
+#define U85_HOST_CLOCK_HZ       30000000UL
 #endif
 
 #define U85_CMD_AREA_SIZE       0x1000UL

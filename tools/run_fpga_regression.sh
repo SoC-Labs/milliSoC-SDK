@@ -33,6 +33,7 @@ supported_apps=(
     sdio_tests
     sdio_dram
     sdio_perf
+    slm_demo
     timer_tests
     u85_tests
     u85_control
@@ -50,6 +51,7 @@ default_apps=(
     sdio_tests
     sdio_dram
     sdio_perf
+    slm_demo
     timer_tests
     u85_tests
     u85_control

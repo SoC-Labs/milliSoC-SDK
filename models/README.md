@@ -5,6 +5,38 @@ Vela configuration used by the milliSoC flow. The compiled model image is
 stored in QSPI flash **above the code images**, so it can be updated
 independently of the application.
 
+## SD-card model store (FW-LLM-001 SLM demonstrator)
+
+The SLM demonstrator (`apps/slm_demo`, FW-LLM-001 Phase 1) uses the **FAT32 SD
+card** as the model store, not QSPI flash: the M85 mounts the card over the
+SDIO + FatFs stack and streams `MVL1` images SD → DRAM (`0x9000_0000`). The
+flash flow documented below (`apps/u85_model`) is unaffected and stays the
+firmware/boot path — per the FW-LLM-001 plan, flash is not the model store for
+the SLM.
+
+**File naming: 8.3 (SFN) only.** FatFs is built with `FF_USE_LFN=0`
+(`libs/fatfs/ffconf.h`), so long file names are **not** supported: name model
+files on the card with the classic 8.3 convention (base ≤ 8 chars, extension
+≤ 3 chars; upper case is safest). `slm_demo` only ever creates/deletes its own
+8.3-named test files and unlinks them at the end, leaving the card as found.
+
+**Card preparation (host-side procedure, SD-start flow):** the card must be
+FAT32 (the current bench card is: 2 FATs, 8-sector clusters, ~7.3 GiB).
+1. Build the model image on the host: `make model MODEL=<name>` produces
+   `build/models/<name>_image.bin` (MVL1: 96-byte header + command stream +
+   weights, CRC32 in the header).
+2. Copy it to the card as `models/<8.3 name>.MVL` — e.g. `w1_test` →
+   `models/W1_TEST.MVL`. The 8.3 base is the model name uppercased and
+   truncated to 8 chars (`slm_demo`'s `sfn83_name()` derives the same name at
+   build time from `MODEL=`), extension `.MVL`; with `FF_USE_LFN=0` the name
+   must fit 8.3.
+3. `slm_demo` section [6] then opens `0:/models/<8.3 name>.MVL`, streams it
+   SD→DRAM (`0x9000_0000`) and verifies the MVL1 header + CRC32. It is
+   strictly read-only: the app's cleanup never deletes a user-loaded model
+   (cleanup only unlinks its own fixed test-file list, plus the model-name
+   file when section [4] itself wrote it). Absent file → informational skip,
+   the rest of the test still runs.
+
 ## Available models
 
 | Model | `.tflite` | NPU MACs/inference | Weights (flash) | Arena (SRAM) | Runtime image | Ops |
@@ -74,7 +106,8 @@ SHA-256 of the source model:
 | Command stream      | 3,968 bytes                                  |
 | Weights             | 20,577 bytes                                 |
 
-Vela predicts ~15 k NPU cycles per inference at 8 MHz, i.e. ~1.9 ms, roughly
+Vela predicts ~15 k NPU cycles per inference, i.e. ~0.5 ms at the 30 MHz
+system clock, roughly
 28× the sine model's work per cycle-normalised inference. It spans 7 flash
 sectors and needs a 14.1 KiB arena, so the runtime arena is raised to 16 KiB
 (see [SRAM budget](#sram-budget)).

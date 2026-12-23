@@ -76,12 +76,13 @@ add it to `ARM_CC_OPTIONS` (or `USER_DEFINE`) in the Makefile, for example
 | `U85_DMA_OPS`       | `32`           | DMA operations per command stream            |
 | `U85_COPY_BYTES`    | `64`           | Bytes per DMA operation (1D transfer)        |
 | `U85_RUNS`          | `100`          | Number of command-stream launches measured   |
-| `U85_NPU_CLOCK_HZ`  | `8000000`      | NPU clock used to convert cycles to descriptors/s |
-| `U85_HOST_CLOCK_HZ` | `8000000`      | M85 clock used for the DWT cross-check       |
+| `U85_NPU_CLOCK_HZ`  | `30000000`     | NPU clock used to convert cycles to descriptors/s |
+| `U85_HOST_CLOCK_HZ` | `30000000`     | M85 clock used for the DWT cross-check       |
 
 Both defaults match the current FPGA bitstream, where the M85 and the U85 share
-an ~8 MHz clock. Note that `SystemFrequency` in `system_exectb_mcu.c` is 50 MHz
-and is *not* the real rate on this FPGA, which is why it is not used here.
+the 30 MHz system clock (settled 23 Dec). Note that `SystemFrequency` in
+`system_exectb_mcu.c` is 50 MHz and is *not* the real rate on this FPGA, which
+is why it is not used here.
 
 The two clock values are assumptions. The NPU number is the meaningful one: the
 `kdescriptors/s/GHz` figure is clock-independent.
@@ -103,6 +104,12 @@ M85 wall clock: 184926 cycles, 23115.750 us at 8 MHz
 U85 DMA throughput: 0.138 Mdescriptors/s, 8.859 MB/s payload (wall clock)
 U85 DMA throughput: 0.141 Mdescriptors/s at 8 MHz NPU clock
 ```
+
+(The `8 MHz` clock figures in the sample above were printed by an older build
+whose clock defaults matched the previous 8 MHz bitstream; on the current
+30 MHz bitstream the same runs print `at 30 MHz` and the rates scale
+accordingly. The `cycles/descriptor` and `kdescriptors/s/GHz` figures are
+clock-independent and unchanged.)
 
 How to read this:
 

@@ -92,10 +92,10 @@
 #define MODEL_MAC_UNITS         128U
 #endif
 #ifndef MODEL_NPU_CLOCK_HZ
-#define MODEL_NPU_CLOCK_HZ      8000000UL
+#define MODEL_NPU_CLOCK_HZ      30000000UL
 #endif
 #ifndef MODEL_HOST_CLOCK_HZ
-#define MODEL_HOST_CLOCK_HZ     8000000UL
+#define MODEL_HOST_CLOCK_HZ     30000000UL
 #endif
 
 #define U85_POLL_TIMEOUT        1000000UL

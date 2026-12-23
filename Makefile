@@ -143,20 +143,42 @@ endif
 # unchanged.  Each source <name>.c produces build/<app>/extra_<name>.o via
 # the pattern rule below (found through the vpath directive).
 #
-# sdio_tests, sdio_dram and sdio_perf pull in the ported SoC Labs SDIO driver,
-# the FatFs disk glue and FatFs itself.  Only the M85 can reach the SDIO
-# controller (0x44002000), so the R5 side of the app is an idle stub.
+# sdio_tests, sdio_dram, sdio_perf and slm_demo pull in the ported SoC Labs
+# SDIO driver, the FatFs disk glue and FatFs itself.  Only the M85 can reach
+# the SDIO controller (0x44002000), so the R5 side of the app is an idle stub.
 # SDIO_DEBUG=0 keeps the driver's per-command debug output OFF the UART (the
 # design works as of 22 Dec with the LGFIFO=15 bitstream; reads need
 # LGFIFO>=9, the WRMULTI write path needs more than 9 — see AGENTS.md); flip
 # to 1 if you need bring-up traces again.
-ifneq ($(filter sdio_tests sdio_dram sdio_perf,$(TESTNAME)),)
+ifneq ($(filter sdio_tests sdio_dram sdio_perf slm_demo,$(TESTNAME)),)
   APP_EXTRA_M_SRCS = $(SOFTWARE_DIR)/libs/Drivers/Source/sdiodrv.c \
 		     $(SOFTWARE_DIR)/libs/Drivers/Source/sdio_diskio.c \
 		     $(SOFTWARE_DIR)/libs/fatfs/ff.c
   APP_DEFINES += -DSDIO_DEBUG=0
 else
   APP_EXTRA_M_SRCS =
+endif
+
+# slm_demo (FW-LLM-001 Phase 1) exercises the SD -> DRAM model-load pipeline.
+# Its section [4] round-trips whatever MVL1 image is embedded in flash by
+# APPEND_MODEL=1, so forward the model name (8.3 card file name is derived
+# from it) and the flash base.  The stamp rewrites only when MODEL changes:
+# the Makefile does not treat APP_DEFINES as a prerequisite, so without it a
+# MODEL switch would reuse a stale object (the usual -D knob trap).
+ifeq ($(TESTNAME),slm_demo)
+  APP_DEFINES += -DMODEL_FLASH_BASE=$(MODEL_FLASH_BASE) \
+                 -DSLM_MODEL_NAME='"$(MODEL)"'
+  # Section [7] (Phase 2: NPU run, weights in DRAM) verifies the model against
+  # the per-model test vectors, so the vector header is a mandatory build input
+  # (same rule as u85_model).  The MODEL stamp + the vectors header as a direct
+  # prerequisite keep the build correct across MODEL switches / vector regen.
+  ifeq ($(wildcard $(MODEL_VECTORS_H)),)
+    $(error no test vectors for MODEL=$(MODEL): $(MODEL_VECTORS_H) is missing; see tools/gen_test_vectors.py)
+  endif
+  APP_DEFINES += -I$(MODEL_VECTORS_DIR) \
+                 -DMODEL_VECTORS_HEADER='"$(MODEL).h"'
+  APP_MODEL_STAMP := $(BUILD_DIR)/$(TESTNAME)/slm_model_name
+  APP_DEPS += $(APP_MODEL_STAMP) $(MODEL_VECTORS_H)
 endif
 
 EXTRA_M_OBJS = $(patsubst %, $(BUILD_DIR)/$(TESTNAME)/extra_%.o, \
@@ -293,6 +315,14 @@ $(APP_CONFIG_STAMP): FORCE
 
 # The selected MODEL changes the included test-vector header and the image
 # being run, both of which are compile-time inputs.
+$(APP_MODEL_STAMP): FORCE
+	@mkdir -p $(dir $@)
+	@echo "$(MODEL)" | cmp -s - $@ || echo "$(MODEL)" > $@
+endif
+
+ifeq ($(TESTNAME),slm_demo)
+# SLM_MODEL_NAME (derived from MODEL) is a compile-time input to the app's
+# 8.3 card file name; rewrite the stamp only when it differs.
 $(APP_MODEL_STAMP): FORCE
 	@mkdir -p $(dir $@)
 	@echo "$(MODEL)" | cmp -s - $@ || echo "$(MODEL)" > $@

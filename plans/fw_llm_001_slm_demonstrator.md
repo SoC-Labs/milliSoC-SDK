@@ -7,9 +7,9 @@
 
 | | |
 |---|---|
-| **Status** | Phase 0 complete — 0.1 (U85↔DRAM), 0.2 (SDIO write + DMA→DRAM), 0.3 (SD throughput), 0.4 (SRAM capacity) and 0.5 (Vela op audit) all done on 22 Dec; Phase 1 next |
-| **Target** | milliSoC FPGA (M85 + R5 + Ethos-U85-128 @ 8 MHz), FAT32 SD card, external DDR4 at `0x9000_0000` |
-| **Last updated** | 2026-12-22 |
+| **Status** | Phase 0 complete (0.1–0.5, 22 Dec); **Phase 1 SD→DRAM pipeline PROVEN on hardware (23 Dec)** — synthetic MVL1 loads byte-exact + CRC32 OK across repeated runs, and the real `w1_test` MVL1 (209,824 B) loads SD→DRAM CRC32-OK at 1.60–1.64 MB/s via the SD-start section [6]; **Phase 2 PROVEN on hardware (23 Dec)** — `w1_test` executes on the NPU with weights fetched from DRAM (6/6 + 600/600, max |diff| 0–1, ~2.0 ms/inference); Phase 3 next |
+| **Target** | milliSoC FPGA (M85 + R5 + Ethos-U85-128 @ 30 MHz), FAT32 SD card, external DDR4 at `0x9000_0000` |
+| **Last updated** | 2026-12-23 |
 
 **Purpose:** demonstrate autoregressive text generation from a quantised
 TinyStories-based language model running entirely on the milliSoC FPGA:
@@ -49,9 +49,9 @@ exists — capacity must be confirmed); U85→DRAM bus reachability **demonstrat
 * **DRAM:** `apps/dram_tests` (M85-owned stress test at `DRAM_BASE
   0x9000_0000`) exists, committed 1447d78; usable capacity to be recorded in
   the board profile per FW-MEM-003.
-* **U85:** 128-MAC array (`ACCEL_CONFIG=ethos-u85-128`), NPU clock 8 MHz on
-  the current FPGA → theoretical peak 128 MAC × 8 MHz = 1.024 GMAC/s
-  (2.048 GOPS). `models/millisoc_vela.ini` already declares `axi1_port=Dram`
+* **U85:** 128-MAC array (`ACCEL_CONFIG=ethos-u85-128`), NPU clock = system
+  clock = 30 MHz on the current FPGA (settled 23 Dec) → theoretical peak
+  128 MAC × 30 MHz = 3.84 GMAC/s (7.68 GOPS). `models/millisoc_vela.ini` already declares `axi1_port=Dram`
   in the system config; the memory mode still maps `const_mem_area=Axi1` for
   the flash flow. U85→DRAM routing is the key unverified path (FW-U85-001:
   "do not assume the U85 master is connected").
@@ -305,25 +305,109 @@ needs DRAM weight placement (Phase 1 loader) or `MODEL_RUN_FROM_FLASH=1`
 **Exit criteria:** any `MVL1` image loads SD→DRAM with CRC PASS across repeated
 runs; load throughput recorded; negative tests behave.
 
+**Status 1 (23 Dec): PIPELINE PROVEN on hardware — but the first "corruption"
+was a software bug in the test app, not the SDIO/DRAM path.** `apps/slm_demo`
+(`slm_demo_M.c` + idle R5 stub; Makefile `APP_EXTRA_M_SRCS` block pulls
+`sdiodrv.c`/`sdio_diskio.c`/`ff.c` and `-DSDIO_DEBUG=0`, plus an slm-specific
+block forwarding `-DMODEL_FLASH_BASE`/`-DSLM_MODEL_NAME` with a stamp so
+`MODEL=` switches rebuild). On the current `LGFIFO=15` bitstream,
+`make run_hw TESTNAME=slm_demo` passes fully and reproducibly (verified over
+multiple consecutive runs):
+
+- `[0]` FAT32 mount (2 FATs, 8-sector clusters, 15 415 296 sectors ≈ 7.3 GiB);
+  `[1]` `/models` mkdir/enumerate; `[3]` negative tests (corrupted payload →
+  CRC32 FAIL reported cleanly, bad magic → rejected, missing file → FR_NO_FILE,
+  no hang); `[5]` cleanup leaves the card exactly as found (0 files remain).
+- `[2]` synthetic MVL1 round-trip: 262 144 B written DRAM→card→DRAM, **CRC32
+  OK, byte-exact vs staging (0/262 144 differ)**. Throughput (M85 DWT @ 30 MHz,
+  FatFs calls only): **write 1.07–1.13 MB/s, SD→DRAM load 1.63 MB/s** — matching
+  the Phase 0.3 `sdio_perf` figures, so a ~4 MB model loads in ~2.6 s as planned.
+- `[6]` **SD-start user-model section (added 23 Dec)** — the real flow per the
+  FW-LLM-001 direction: the model starts on the FAT32 card (host-loaded), never
+  flash (real models will outgrow it). Section [6] opens
+  `0:/models/<8.3 name of MODEL=>` (e.g. `W1_TEST.MVL`), streams it SD→DRAM
+  and verifies the MVL1 header + CRC32; strictly read-only (never sets
+  `created_real`, so cleanup cannot delete the user's file) and skips
+  informationally when absent. **Real-model load VERIFIED 23 Dec:** with
+  `models/W1_TEST.MVL` (209 824 B) loaded by the operator, section [6] streams
+  it SD→DRAM with **CRC32 OK (0x5d961305)**, header identity matching w1_test
+  (221 184 MACs, input 288 B, output 768 B, arena 2 112 B), load
+  **1.60–1.64 MB/s** over consecutive runs; cleanup leaves the user file intact
+  (`/models scan: 1 file(s) remain`). Absent-file skip path also verified (the
+  full test still PASSes and prints the exact enable hint). Section [4] flash
+  round-trip remains the APPEND_MODEL convenience path for tiny test models.
+
+**Root cause of the apparent content-dependent data corruption (settled 23
+Dec): a bug in `slm_demo`'s own `stream_file_to_window()` read loop, not the
+hardware.** The loop called `f_read(&slm_fil, win, chunk, &br)` with the
+destination pinned at `win` instead of `win + ofs`, so every 32 KiB chunk
+overwrote `win[0..32K]` and the buffer ended up holding the file's *last* chunk
+(the rest stale/sentinel). FatFs `f_read` fills the caller's buffer from its base
+on every call, so the destination must advance with the file offset. The fix is
+one line (`win` → `win + ofs`). This explains every observed symptom: the
+"corruption" was `content ^ 0x80`-looking only for content that is *not*
+invariant under a 0x38000-byte (last-chunk) offset shift — the `i^(i>>8)`
+pattern isn't, while the ramp (`i&0xFF`, and 0x38000 ≡ 0 mod 256) and constant
+fills are, which is why those "looked faithful" and the pattern "corrupted".
+Single-`f_read` reads (D9/D7) and `sdio_perf` were always byte-exact. The
+SDIO controller DMA, DRAM and FatFs paths are faithful for all content; the
+`sdio_tests`/`sdio_regs`/`sdio_perf` cross-checks (all PASS, same
+`TST_PATTERN`) had already shown the hardware was clean. **Lesson: a chunked
+`f_read` loop must offset the destination buffer by the running file offset.**
+
 ### Phase 2 — Fully-connected model executes on the NPU from DRAM
 
-1. **Vela memory mode for DRAM weights.** Add a `[Memory_Mode.MilliSoC_Dram]`
-   section to `models/millisoc_vela.ini` (const/weights on the DRAM port,
-   arena/scratch on SRAM); select via the existing `VELA_MEMORY_MODE` make
-   variable. The system config already declares `axi1_port=Dram`.
-2. **Compile + run `w1_test`:** `make model MODEL=w1_test
-   VELA_MEMORY_MODE=MilliSoC_Dram`, then run it from the SD-loaded DRAM copy
-   with the weight region base mapped to `0x9000_0000+`; compare against the
-   Phase 1 vectors with the existing 2-LSB tolerance.
-3. **Benchmark:** MMAC/s and PMU cycles/MAC vs the SRAM-copy mode
-   (`MODEL_RUN_FROM_FLASH=0` path) to quantify the DRAM weight-streaming cost.
+**Status 2 (23 Dec): PROVEN on hardware — `w1_test` runs on the NPU with
+weights fetched directly from DRAM, end-to-end from the SD card.** Section [7]
+of `apps/slm_demo` passes fully for both models (`w1_test` and the A/B control
+`hello_world_int8`): [7a] (command fetch from SRAM) 6/6 vectors, [7b] (command
+fetch from DRAM — the full SD→DRAM→NPU path) 6/6 vectors, benchmark 600/600
+outputs, max |diff| 0–1 (tolerance 2). w1_test: 0.179 cycles/MAC (PMU),
+~167 MMAC/s at the 30 MHz NPU clock (= system clock, settled 23 Dec),
+~2.0 ms/inference wall —
+weight-bandwidth-bound (~209 KB of weights streamed from DRAM per inference,
+~104 MB/s, matching the Phase 0 NPU↔DRAM bandwidth). Two findings closed the
+debug:
+
+- **The weight-base convention was the bug behind the whole hang/garbage
+  saga.** The Vela stream's weight offsets are **0-based from the weight
+  base** (same convention as `u85_model`: `weight_base = image +
+  weight_offset`). Pointing `BASEP_ARRAY[weight_region]` at the *image base*
+  (`0x9000_0000`) instead of the weights themselves (`+0x1C0`) made the NPU
+  read the MVL1 header + command stream as "weights" → garbage outputs and a
+  wedged NPU. One line fixed it; `QCONFIG`/`REGIONCFG` were never the problem.
+- **All three U85 AXI ports (SRAM0, SRAM1, EXT) see the same system address
+  map** (integration fact): port routing is a traffic-steering choice, not a
+  correctness one. The arrangement used in [7] is the maximum-traffic one:
+  weights (DRAM `0x9000xxxx`) → EXT port (`REGIONCFG` region-0 field = 1),
+  feature-map arena (SRAM `0x3000xxxx`) → SRAM port, command fetch per
+  variant. Both `REGIONCFG=0x0` and `0x1` pass; w1_test throughput is
+  identical (weight streaming from DRAM is the bottleneck, not NPU port
+  saturation) — the split layout matters for larger models.
+
+1. ~~**Vela memory mode for DRAM weights.**~~ **Not needed:** the command
+   stream's addresses are region-relative, so weights-in-DRAM requires only
+   the `BASEP` fix above — no recompilation. The
+   `[Memory_Mode.MilliSoC_Dram]` section added to `millisoc_vela.ini` is
+   cosmetic (kept for documentation of the intended placement).
+2. **Compile + run `w1_test`:** ~~`make model MODEL=w1_test
+   VELA_MEMORY_MODE=MilliSoC_Dram`~~ run from the SD-loaded DRAM copy with
+   the weight region base mapped to `0x9000_0000+weight_offset` — **done,
+   6/6 vectors, max |diff| 0–1** (both [7a] and [7b] command-fetch variants).
+3. **Benchmark:** ~~MMAC/s and PMU cycles/MAC vs the SRAM-copy mode~~ —
+   **done:** 0.179 cycles/MAC, ~2.0 ms/inference wall (weight-bandwidth-bound
+   at ~104 MB/s of DRAM weight traffic); compare against `u85_model`'s
+   SRAM-copy mode (hello_world: 2.796 cycles/MAC — different model, not
+   directly comparable; the w1_test comparison is item 4's scale probe).
 4. **Scale probe (optional but recommended before the transformer):** build a
    larger dense model (few hundred K params, e.g. 768→3072) and repeat, to
    confirm sustained DRAM weight streaming does not collapse throughput.
+   **Not yet done** — natural first step of Phase 3 prep.
 
-**Exit criteria:** NPU reads weights from DRAM correctly at measured
-throughput; the full memory architecture (SD→DRAM→U85) is proven with a real
-model. This closes the FW-U85-001 memory-route question for the DRAM path.
+**Exit criteria (MET 23 Dec):** NPU reads weights from DRAM correctly at
+measured throughput; the full memory architecture (SD→DRAM→U85) is proven with
+a real model. This closes the FW-U85-001 memory-route question for the DRAM
+path.
 
 ### Phase 3 — TinyStories model preparation (host-side)
 
@@ -430,8 +514,11 @@ tokens/s recorded; regression mode PASS; interactive demo works end-to-end.
   0x4); ~115–130 MB/s wall for small-copy DMA (M85 DWT @ 30 MHz; overhead-
   dominated at 128 KiB/pass, so treat as a floor, not a ceiling). The biggest
   plan risk is retired: no RTL change needed for DRAM-resident weights.**
-  Follow-up: PMU cycle counts imply a ~30 MHz NPU/PMU clock, not the assumed
-  8 MHz — settle the real NPU clock before throughput maths (Phase 4.3).
+  Follow-up: ~~PMU cycle counts imply a ~30 MHz NPU/PMU clock, not the assumed
+  8 MHz — settle the real NPU clock before throughput maths (Phase 4.3).~~
+  **SETTLED (23 Dec, user-confirmed): NPU clock = system clock = 30 MHz**
+  (the 8 MHz figure was the previous bitstream's clock); all clock-defaulted
+  throughput defines in the U85 apps updated to 30 MHz.
 * ~~Can the SDIO internal DMA target DRAM, or is CPU-driven loading the norm?~~
   **ANSWERED (22 Dec, FW-LLM-001 Phase 0.2, `apps/sdio_dram` on hardware):**
   both directions work through the controller's internal DMA — reads (card→DRAM,

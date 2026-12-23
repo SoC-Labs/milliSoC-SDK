@@ -114,9 +114,10 @@
 #endif
 
 /* Clocks (override if the bitstream differs). The M85 DWT counter is the only
- * absolute time reference; the U85 PMU counts NPU cycles. */
+ * absolute time reference; the U85 PMU counts NPU cycles. NPU clock = system
+ * clock = 30 MHz on the current bitstream (settled 23 Dec). */
 #ifndef U85_NPU_CLOCK_HZ
-#define U85_NPU_CLOCK_HZ      8000000UL
+#define U85_NPU_CLOCK_HZ      30000000UL
 #endif
 #ifndef U85_HOST_CLOCK_HZ
 #define U85_HOST_CLOCK_HZ     30000000UL
