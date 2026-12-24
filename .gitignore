@@ -9,3 +9,41 @@ __pycache__/
 *.pyc
 
 *.log
+
+# ---------------------------------------------------------------------------
+# TinyStories-1M (FW-LLM-001 SLM demonstrator)
+#
+# Licence check (24 Dec):
+#   * Model checkpoint  roneneldan/TinyStories-1M  -- MIT (owner roneneldan
+#     confirmed in HF discussion #15, Sep 2026).  Permissive; redistribution OK.
+#   * Training text     roneneldan/TinyStories      -- CDLA-Sharing-1.0
+#     (permissive data licence; attribution + share-alike on derivatives).
+#   * BPE vocab/merges  GPT-2 lineage (permissive).
+# All are licence-compatible with committing, so the exclusions below are repo
+# hygiene (size), not legal: these are large and/or reproducible, and the project
+# already ships tools/fetch_tinystories.py to pull the source set (SHA-256s in
+# models/tinystories_1m/PROVENANCE.txt verify a fetch).  Kept out of git history
+# so clones stay small; regenerate locally with the committed scripts.
+# ---------------------------------------------------------------------------
+
+# Source artefacts -- fetch with:  python tools/fetch_tinystories.py
+models/tinystories_1m/pytorch_model.bin
+models/tinystories_1m/TinyStories-train-sample.txt
+models/tinystories_1m/tokenizer.json
+models/tinystories_1m/vocab.json
+models/tinystories_1m/merges.txt
+
+# Generated / reproducible build artefacts (regenerate with the committed tools):
+#   bpe_tables.bin   <- models/gen_tokenizer_tables.py
+#   *_dynamic.tflite / *_int8.tflite / *_stages.tflite
+#                      <- models/create_tinystories_tflite.py
+#   on_target/        <- models/extract_slm_weights.py
+#   npu_subgraphs/    <- models/build_npu_subgraphs.py + Vela
+#   tensor_dump.txt   <- models/diag_dump_all_tensors.py
+models/tinystories_1m/bpe_tables.bin
+models/tinystories_1m/tensor_dump.txt
+models/tinystories_1m/on_target/
+models/tinystories_1m/npu_subgraphs/
+models/tinystories_1m_dynamic.tflite
+models/tinystories_1m_int8.tflite
+models/tinystories_1m_stages.tflite

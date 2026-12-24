@@ -1,0 +1,12 @@
+TinyStories-1M source artefacts (FW-LLM-001 Phase 3)
+model repo:   https://huggingface.co/roneneldan/TinyStories-1M
+dataset repo: https://huggingface.co/roneneldan/TinyStories
+TinyStories-train-sample.txt = first 2 MiB of TinyStories-train.txt
+(full file is 1,924,281,556 bytes; fetched Range bytes=0-2097151)
+license: CDLA-Sharing-1.0 (dataset), model per HF card
+config.json  sha256=ff74c30d5ebb5ab1da0f2ea479adf7197c504b42b5522a858c334ab91ed4958c
+vocab.json  sha256=3ba3c3109ff33976c4bd966589c11ee14fcaa1f4c9e5e154c2ed7f99d80709e7
+merges.txt  sha256=1ce1664773c50f3e0cc8842619a93edc4624525b728b188a9e0be33b7726adc5
+tokenizer.json  sha256=f6ed3d307010c244c22aeffbde05f419cf277c23e64cf98b673cac5449cfeff5
+pytorch_model.bin  sha256=07f9609ea882b8163ff3b23d40e2b82cb715d409631beb15c84b164f3877dae7
+TinyStories-train-sample.txt  sha256=5352b299dcb1a32898b2d779b145b5a05f3e1265953fd21c264c9f9f9c9ae33d

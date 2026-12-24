@@ -341,6 +341,13 @@ See [`models/README.md`](models/README.md) for the Vela knobs and
 [`apps/u85_model/README.md`](apps/u85_model/README.md) for the image format,
 memory layout and expected output.
 
+The `models/` directory also holds the FW-LLM-001 SLM demonstrator set
+(`tinystories_1m_dynamic.tflite` + tokenizer artefacts + partition spec),
+which deliberately does **not** go through the Vela raw flow above — see
+[`models/README.md`](models/README.md) ("Model choice:
+tinystories_1m_dynamic") and
+[`plans/fw_llm_001_slm_demonstrator.md`](plans/fw_llm_001_slm_demonstrator.md).
+
 ## Tooling
 
 The following tools help with image building, model compilation and hardware testing:

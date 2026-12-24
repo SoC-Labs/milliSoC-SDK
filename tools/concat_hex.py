@@ -28,6 +28,13 @@ import sys
 
 PREAMBLE_WORDS = 4          # m_offset, m_size, r_offset, r_size
 BYTES_PER_WORD  = 4
+# The M85 ITCM is 64 KiB (ITCM_SIZE in the M85 sys_memory_map.h): the
+# bootloader DMAs the whole M image into it at 0x0, so an M image larger than
+# this cannot boot -- the ITCM-preload DMA writes past the TCM, the DMA error
+# IRQ floods "Unknown IRQ on CH0!" on the R5, and the M85 is never released.
+# Fail loudly at build time instead (apps/bpe_check hit exactly this when a
+# 64 KiB corpus string literal landed in .ANY(+RO)).
+M85_ITCM_LIMIT  = 0x10000
 # The flash programmer writes the QSPI FIFO four 32-bit words at a time, so the
 # image length is aligned to 16 bytes.  A tail that is not a whole number of
 # FIFO words makes the last page-program transaction partial, which the
@@ -128,6 +135,15 @@ def concat_hex(args):
 
     m_size_words = len(m_data) // BYTES_PER_WORD
     r_size_words = len(r_data) // BYTES_PER_WORD
+
+    if len(m_data) > M85_ITCM_LIMIT:
+        sys.exit(f"ERROR: M image is {len(m_data)} bytes, which exceeds the "
+                 f"M85 ITCM ({M85_ITCM_LIMIT} bytes).  The M85 links its code "
+                 f"into the 64 KiB ITCM; an image larger than that cannot boot "
+                 f"(the bootloader's ITCM-preload DMA errors out and the M85 "
+                 f"is never released -- the R5 floods 'Unknown IRQ on CH0!').  "
+                 f"Shrink the M85 image (e.g. move large const data out of "
+                 f".ANY(+RO), or SD-host it like the BPE tables).")
 
     m_offset = PREAMBLE_WORDS * BYTES_PER_WORD
     r_offset = m_offset + len(m_data)

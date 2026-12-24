@@ -150,13 +150,25 @@ endif
 # design works as of 22 Dec with the LGFIFO=15 bitstream; reads need
 # LGFIFO>=9, the WRMULTI write path needs more than 9 — see AGENTS.md); flip
 # to 1 if you need bring-up traces again.
-ifneq ($(filter sdio_tests sdio_dram sdio_perf slm_demo,$(TESTNAME)),)
+ifneq ($(filter sdio_tests sdio_dram sdio_perf slm_demo bpe_check,$(TESTNAME)),)
   APP_EXTRA_M_SRCS = $(SOFTWARE_DIR)/libs/Drivers/Source/sdiodrv.c \
 		     $(SOFTWARE_DIR)/libs/Drivers/Source/sdio_diskio.c \
 		     $(SOFTWARE_DIR)/libs/fatfs/ff.c
   APP_DEFINES += -DSDIO_DEBUG=0
 else
   APP_EXTRA_M_SRCS =
+endif
+
+# Apps using the M85 byte-level BPE tokenizer (FW-LLM-001 Phase 4): pull in
+# libs/common/bpe/bpe_tokenizer.c and its header + the generated tokenizer
+# corpus/tables include path.  The corpus header is a generated build input
+# (models/gen_tokenizer_tables.py), so it must be a prerequisite or a
+# regeneration would not trigger a rebuild (the usual stale-object trap).
+ifneq ($(filter bpe_check,$(TESTNAME)),)
+  APP_EXTRA_M_SRCS += $(SOFTWARE_DIR)/libs/common/bpe/bpe_tokenizer.c
+  APP_DEFINES += -I$(SOFTWARE_DIR)/libs/common/bpe \
+                 -I$(MODEL_DIR)/tinystories_1m
+  APP_DEPS += $(MODEL_DIR)/tinystories_1m/bpe_corpus.h
 endif
 
 # slm_demo (FW-LLM-001 Phase 1) exercises the SD -> DRAM model-load pipeline.

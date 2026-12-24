@@ -19,6 +19,8 @@ R5_COM, UART_BAUD, DSTREAM_CONN, CDB_ROOT, CDB_ENTRY, HW_PYTHON,
 BOOT_TIMEOUT, and FLASH_TIMEOUT.
 
 u85_model is built with APPEND_MODEL=1 so its model is programmed with the app.
+bpe_check needs models/tinystories_1m/bpe_tables.bin on the card as
+TINYTOK.BIN (FW-LLM-001 Phase 4 tokenizer cross-check).
 Logs are saved under build/<app>/ by tools/hw_run.py.
 EOF
 }
@@ -26,6 +28,7 @@ EOF
 supported_apps=(
     hello
     bus_access
+    bpe_check
     debug_access
     dma_tests
     mhu_tests
@@ -44,6 +47,7 @@ supported_apps=(
 default_apps=(
     hello
     bus_access
+    bpe_check
     debug_access
     dma_tests
     mhu_tests
