@@ -45,7 +45,11 @@ extern "C" {
 /* One compiled Ethos-U85 matmul subgraph.  in_dim/out_dim are the logical
  * activation widths (qkv 64->192, out 64->64, fc1 64->256, fc2 256->64,
  * lm_head 64->50257).  The region indices are the U85 region numbers the
- * command stream uses; the platform run_npu callback resolves them to bases. */
+ * command stream uses; the platform run_npu callback resolves them to bases.
+ * in_offset/out_offset are the stream's region-relative offsets of the IFM/OFM
+ * inside the feature-map (scratch) region: the NPU reads the quantised input
+ * at arena+in_offset and writes its output at arena+out_offset (the platform
+ * layer sizes its SRAM arena to the largest scratch_size). */
 typedef struct {
     const uint8_t *cmd;            /* command-stream bytes (QBASE payload) */
     uint32_t       cmd_size;       /* bytes of command stream              */
@@ -56,6 +60,8 @@ typedef struct {
     uint32_t       scratch_region;
     uint32_t       in_dim;
     uint32_t       out_dim;
+    uint32_t       in_offset;      /* IFM offset inside the FM region       */
+    uint32_t       out_offset;     /* OFM offset inside the FM region       */
 } slm_sg_t;
 
 /* Per-subgraph int8 boundary constants (index order == npu_manifest.json).
@@ -75,15 +81,10 @@ typedef struct {
 typedef int (*slm_run_npu_fn)(const slm_sg_t *sg, const int8_t *in,
                                int8_t *out, void *user);
 
-/* Softmax exp LUT geometry (must match the simulator). */
-#define SLM_SC_FRAC     8
-#define SLM_FRAC_EXP    24
-#define SLM_EXP_RANGE   96
-#define SLM_EXP_OFF     (SLM_EXP_RANGE * (1u << SLM_SC_FRAC))
-#define SLM_EXP_LUT_LEN (SLM_EXP_OFF + 1u)
-/* GELU tanh LUT geometry. */
-#define SLM_TANH_A      8
-#define SLM_TANH_STEPS  1024
+/* LUT geometry (SLM_SC_FRAC / SLM_FRAC_EXP / SLM_EXP_RANGE / SLM_EXP_OFF /
+ * SLM_EXP_LUT_LEN / SLM_TANH_A / SLM_TANH_STEPS) lives in slm_dram_layout.h
+ * -- it also reserves the LUT storage regions there.  The table VALUES are
+ * generated host-side (models/sim_forward_int.py) and loaded from the blob. */
 
 /* The forward-loop state + the tables it reads.  All pointers are caller-owned;
  * the loop writes only the KV cache and f->pos.  Scratch buffers are supplied by

@@ -195,10 +195,12 @@ ifeq ($(TESTNAME),slm_demo)
   # so a regen triggers a rebuild (the usual stale-object trap).
   APP_EXTRA_M_SRCS += $(SOFTWARE_DIR)/libs/common/slm/slm_fwd.c
   APP_DEFINES += -I$(SOFTWARE_DIR)/libs/common/slm \
+                 -I$(MODEL_DIR)/tinystories_1m/on_target \
                  -I$(MODEL_DIR)/tinystories_1m/on_target/npu
   APP_MODEL_STAMP := $(BUILD_DIR)/$(TESTNAME)/slm_model_name
   APP_DEPS += $(APP_MODEL_STAMP) $(MODEL_VECTORS_H) \
-              $(MODEL_DIR)/tinystories_1m/on_target/npu/slm_fwd_const.h
+              $(MODEL_DIR)/tinystories_1m/on_target/npu/slm_fwd_const.h \
+              $(MODEL_DIR)/tinystories_1m/on_target/slm_blob_info.h
 endif
 
 EXTRA_M_OBJS = $(patsubst %, $(BUILD_DIR)/$(TESTNAME)/extra_%.o, \

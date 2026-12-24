@@ -510,6 +510,26 @@ shared SRAM; weight-bandwidth-bound as predicted: 1.26 M DRAM-access cycles ≫
 compile). Next: M85 orchestration of the per-subgraph command streams + the
 integer forward loop (attention scores/softmax in int32 per spec §4).
 
+**Status 4.3+ (24 Dec): ON-TARGET GENERATION PROVEN — fluent English on all
+three prompts.** `libs/common/slm/slm_fwd.{h,c}` (cd31ef4) is the bit-exact M85
+port of `models/sim_forward_int.py` (Q16 activations, integer LN/GELU/softmax,
+NPU matmuls via a caller-supplied `run_npu` callback); `apps/slm_demo` section
+[8] wires it end to end: master blob SD→DRAM (9,163,008 B @ 1.634 MB/s, CRC32
+verified on-target against `slm_blob_info.h`), 3 prompts × 48 greedy tokens,
+**5,643 NPU calls / 171 steps, zero faults, deterministic across runs**; prompt
+0 matches the host reference for its first 4 tokens before greedy-chaos
+divergence, and all three generated streams decode to coherent English
+(`models/decode_llm_gen.py`). Two producer bugs fixed on the way: `build_slm_npu.py`
+was storing the Vela **COP1 driver payload** verbatim (QBASE needs the stripped
+register stream — `strip_driver_payload` now applied) and the I/O tensor offsets
+(`input_offset`/`output_offset`: the stream reads the IFM at region+offset and
+writes the OFM at region+0) are now recorded in the manifest + `slm_fwd_const.h`
+tables. Throughput: ~4.0 M cycles/step (1.109 cycles/MAC, 27 MMAC/s wall) —
+weight-bandwidth-bound as predicted (4.15 MB of weights/token), but effective
+~31 MB/s vs w1_test's ~105 MB/s (33 per-step subgraph calls + the 3.7 MB lm_head
+call): tuning headroom, not a correctness issue. Remaining Phase 4 items: 4.4
+sampling (temperature/top-k), 4.5 UART front-end, 4.6 regression-mode polish.
+
 1. **DRAM layout manager:** fixed-offset reservation for weights, per-subgraph
    command streams, KV cache, activations, tokenizer tables; size checks at load
    time that fail loudly (`Model image FAIL` style) rather than corrupting

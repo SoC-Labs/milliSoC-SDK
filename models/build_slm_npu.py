@@ -51,6 +51,12 @@ CKPT = os.path.join(TS, "pytorch_model.bin")
 VELA_INI = os.path.join(HERE, "millisoc_vela.ini")
 OUT = os.path.join(TS, "on_target", "npu")
 
+# Vela's raw npz cmd_data is the COP1 *driver payload*; the NPU's QBASE wants
+# the bare register command stream, so strip the payload wrapper (same routine
+# tools/model_to_image.py uses for the flash-image path).
+sys.path.insert(0, os.path.join(HERE, os.pardir, "tools"))
+from model_to_image import strip_driver_payload  # noqa: E402
+
 os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")
 
 # Architecture (mirrors slm_dram_layout.h / config.json).
@@ -205,7 +211,24 @@ def main():
                     help="comma list of roles to build (qkv,out,fc1,fc2,lm_head)")
     ap.add_argument("--rep-n", type=int, default=200,
                     help="representative-dataset samples per subgraph")
+    ap.add_argument("--header-only", action="store_true",
+                    help="re-emit slm_fwd_const.h from the existing "
+                         "npu_manifest.json (no Vela run)")
     args = ap.parse_args()
+
+    if args.header_only:
+        man_path = os.path.join(OUT, "npu_manifest.json")
+        with open(man_path, encoding="utf-8") as f:
+            manifest = json.load(f)
+        sd = load_state_dict()
+        manifest["wte_scale"], manifest["wte_zero_point"] = \
+            asym_quant_i8(sd["transformer.wte.weight"])[1:]
+        manifest["wpe_scale"], manifest["wpe_zero_point"] = \
+            asym_quant_i8(sd["transformer.wpe.weight"][:MAX_CTX])[1:]
+        write_c_header(manifest, os.path.join(OUT, "slm_fwd_const.h"))
+        print(f"re-emitted {os.path.join(OUT, 'slm_fwd_const.h')} "
+              f"({len(manifest['subgraphs'])} subgraphs)", flush=True)
+        return
 
     if not os.path.exists(CKPT):
         print(f"ERROR: checkpoint not found: {CKPT}", file=sys.stderr)
@@ -261,16 +284,36 @@ def main():
             print("  Vela produced no npz?!", flush=True)
             return None
         with np.load(npz_path, allow_pickle=True) as z:
-            cmd = np.asarray(z["cmd_data"]).tobytes()
+            payload = np.asarray(z["cmd_data"]).tobytes()
             wts = np.asarray(z["weight_data"]).tobytes()
             regions = {k: int(np.asarray(z[k]).reshape(-1)[0])
                        for k in ("weight_region", "input_region",
                                  "output_region", "scratch_region")
-                       if k in z.files}
+                       if k in z.files and np.asarray(z[k]).size}
             sizes = {k: int(np.asarray(z[k]).reshape(-1)[0])
-                     for k in ("input_size", "output_size", "scratch_size",
-                               "scratch_fast_size")
-                     if k in z.files}
+                     for k in ("scratch_size", "scratch_fast_size")
+                     if k in z.files and np.asarray(z[k]).size}
+            # Region-relative offsets of the I/O tensors inside the feature-map
+            # (scratch) region: the NPU stream reads the IFM at region+input_offset
+            # and writes the OFM at region+output_offset.  The M85 must place the
+            # quantised input at arena+input_offset and read the output from
+            # arena+output_offset (section [8]).
+            in_off = int(np.asarray(z["input_offset"]).reshape(-1)[0]) \
+                if "input_offset" in z.files and np.asarray(z["input_offset"]).size else 0
+            out_off = int(np.asarray(z["output_offset"]).reshape(-1)[0]) \
+                if "output_offset" in z.files and np.asarray(z["output_offset"]).size else 0
+            in_elem = int(np.asarray(z["input_elem_size"]).reshape(-1)[0]) \
+                if "input_elem_size" in z.files and np.asarray(z["input_elem_size"]).size else 1
+            out_elem = int(np.asarray(z["output_elem_size"]).reshape(-1)[0]) \
+                if "output_elem_size" in z.files and np.asarray(z["output_elem_size"]).size else 1
+        sizes["input_size"] = in_dim * in_elem
+        sizes["output_size"] = out_dim * out_elem
+
+        # The NPU's QBASE wants the BARE register command stream, not the COP1
+        # driver payload Vela wraps it in (feeding the payload verbatim faults
+        # the command parser on the "COP1" word).  Strip it here so the master
+        # blob carries exactly what the NPU consumes.
+        cmd, config_word, id_word = strip_driver_payload(payload)
 
         cmd_path = os.path.join(OUT, "cmd_" + stem + ".bin")
         wts_path = os.path.join(OUT, "wts_" + stem + ".bin")
@@ -294,6 +337,7 @@ def main():
             "macs": in_dim * out_dim,
             "cmd_size": len(cmd), "cmd_sha256": sha256(cmd),
             "wts_size": len(wts), "wts_sha256": sha256(wts),
+            "input_offset": in_off, "output_offset": out_off,
             "regions": regions, "sizes": sizes,
             "input_quant": in_q, "output_quant": out_q,
         }
@@ -350,8 +394,16 @@ def main():
     # ---- budget cross-check --------------------------------------------
     tot_cmd = sum(e["cmd_size"] for e in manifest["subgraphs"])
     tot_wts = sum(e["wts_size"] for e in manifest["subgraphs"])
+    perlayer_wts = sum(e["wts_size"] for e in manifest["subgraphs"]
+                       if e["layer"] is not None)
+    lmhead_wts = sum(e["wts_size"] for e in manifest["subgraphs"]
+                     if e["layer"] is None)
     print(f"\n{len(manifest['subgraphs'])} subgraphs: "
           f"cmd {tot_cmd} B, weights {tot_wts} B", flush=True)
+    print(f"  per-layer weights {perlayer_wts} B, lm_head weights "
+          f"{lmhead_wts} B -- if these changed, update SLM_SZ_NPU_WEIGHTS / "
+          f"SLM_SZ_NPU_LMHEAD in slm_dram_layout.h and re-run "
+          f"extract_slm_weights.py", flush=True)
 
 
 def write_c_header(manifest, path):
@@ -363,6 +415,13 @@ def write_c_header(manifest, path):
         where QIN_NUM = round(2**16 / scale)  (i.e. x/scale with scale=Q16 units)
       * boundary int8->Q16 dequantise: y = rshift_round((q-zp)*QOUT_NUM, 16)
         where QOUT_NUM = round(scale * 2**32)
+
+    Also emits the per-subgraph tables the platform layer wires into slm_fwd_t:
+    absolute DRAM addresses of each subgraph's Vela-packed weights and command
+    stream (the master blob is mapped at DRAM_BASE, laid out per
+    slm_dram_layout.h), sizes, dims and the boundary/MS/SV arrays.  Subgraph
+    index order == manifest order == slm_fwd.c's L*4 + {qkv,out,fc1,fc2},
+    lm_head last.
     """
     def fx(scale, num_bits):
         return int(round(scale * (1 << num_bits)))
@@ -374,6 +433,7 @@ def write_c_header(manifest, path):
     w("#define SLM_FWD_CONST_H")
     w("")
     w("#include <stdint.h>")
+    w("#include \"slm_dram_layout.h\"")
     w("")
     w("/* --- fixed-point helpers (Q-constants are plain integers) --------- */")
     w("#define SLM_FRAC            16")
@@ -407,14 +467,26 @@ def write_c_header(manifest, path):
         if e["role"] == "qkv":
             oq = e.get("output_quant") or {}
             qkv_sout[e["layer"]] = float(oq.get("scale", 0.0))
+    ms_arr, sv_arr = [], []
     for L in range(N_LAYERS):
         s_out = qkv_sout.get(L, 0.0)
         ms = int(round(s_out * s_out * (1 << 24)))
         sv = int(round(s_out * (1 << 16)))
         w("#define SLM_MS_L%-2d          %dLL" % (L, ms))
         w("#define SLM_SV_L%-2d           %d" % (L, sv))
+        ms_arr.append(ms)
+        sv_arr.append(sv)
     w("")
     w("/* Per-subgraph boundary quant constants (index order == manifest). */")
+    bnd_qin, bnd_zin, bnd_qout, bnd_zout = [], [], [], []
+    sg_wts_addr, sg_wts_size, sg_cmd_addr, sg_cmd_size = [], [], [], []
+    sg_in_dim, sg_out_dim = [], []
+    sg_in_off, sg_out_off = [], []
+    sg_w_reg, sg_in_reg, sg_out_reg, sg_scr_reg = [], [], [], []
+    sg_scratch = []
+    wts_cum = 0          # running offset within the NPU_WEIGHTS region
+    lmhead_cum = 0       # running offset within the NPU_LMHEAD region
+    cmd_cum = 0          # running offset within the CMDSTREAM region
     for i, e in enumerate(manifest["subgraphs"]):
         stem = e["name"]
         iq = e.get("input_quant") or {}
@@ -432,6 +504,68 @@ def write_c_header(manifest, path):
         w("#define SLM_%s_ZP_IN      %d" % (stem.upper(), z_in))
         w("#define SLM_%s_QOUT_NUM  %dLL" % (stem.upper(), qout_num))
         w("#define SLM_%s_ZP_OUT     %d" % (stem.upper(), z_out))
+        bnd_qin.append(qin_num)
+        bnd_zin.append(int(z_in))
+        bnd_qout.append(qout_num)
+        bnd_zout.append(int(z_out))
+        # Absolute DRAM addresses of this subgraph's Vela-packed weights and
+        # command stream, as C expressions against slm_dram_layout.h (the master
+        # blob maps at DRAM_BASE; the extractor packs the weight blobs
+        # contiguously in manifest order: the 32 per-layer subgraphs fill
+        # SLM_OFF_NPU_WEIGHTS, lm_head fills SLM_OFF_NPU_LMHEAD, and the
+        # command streams fill SLM_OFF_CMDSTREAM).
+        if e["layer"] is None:
+            wts_addr = "SLM_ABS(SLM_OFF_NPU_LMHEAD) + %d" % lmhead_cum
+            lmhead_cum += e["wts_size"]
+        else:
+            wts_addr = "SLM_ABS(SLM_OFF_NPU_WEIGHTS) + %d" % wts_cum
+            wts_cum += e["wts_size"]
+        cmd_addr = "SLM_ABS(SLM_OFF_CMDSTREAM) + %d" % cmd_cum
+        cmd_cum += e["cmd_size"]
+        sg_wts_addr.append(wts_addr)
+        sg_wts_size.append(e["wts_size"])
+        sg_cmd_addr.append(cmd_addr)
+        sg_cmd_size.append(e["cmd_size"])
+        sg_in_dim.append(e["in_dim"])
+        sg_out_dim.append(e["out_dim"])
+        sg_in_off.append(int(e.get("input_offset", 0)))
+        sg_out_off.append(int(e.get("output_offset", 0)))
+        regs = e.get("regions") or {}
+        sg_w_reg.append(int(regs.get("weight_region", 0)))
+        sg_in_reg.append(int(regs.get("input_region", 0)))
+        sg_out_reg.append(int(regs.get("output_region", 0)))
+        sg_scr_reg.append(int(regs.get("scratch_region", 0)))
+        sg_scratch.append(int((e.get("sizes") or {}).get("scratch_size", 0)))
+
+    def emit_array(name, ctype, values):
+        w("static const %s %s[%d] = {" % (ctype, name, len(values)))
+        for j in range(0, len(values), 8):
+            w("    " + ", ".join(str(v) for v in values[j:j + 8]) + ",")
+        w("};")
+
+    w("")
+    w("/* Per-subgraph tables (index order == npu_manifest.json == the order")
+    w(" * models/extract_slm_weights.py packs the master blob).  Addresses are")
+    w(" * absolute (DRAM_BASE + layout offset). */")
+    emit_array("slm_bnd_qin", "int64_t", bnd_qin)
+    emit_array("slm_bnd_zp_in", "int32_t", bnd_zin)
+    emit_array("slm_bnd_qout", "int64_t", bnd_qout)
+    emit_array("slm_bnd_zp_out", "int32_t", bnd_zout)
+    emit_array("slm_sg_wts_addr", "uint32_t", sg_wts_addr)
+    emit_array("slm_sg_wts_size", "uint32_t", sg_wts_size)
+    emit_array("slm_sg_cmd_addr", "uint32_t", sg_cmd_addr)
+    emit_array("slm_sg_cmd_size", "uint32_t", sg_cmd_size)
+    emit_array("slm_sg_in_dim", "uint32_t", sg_in_dim)
+    emit_array("slm_sg_out_dim", "uint32_t", sg_out_dim)
+    emit_array("slm_sg_in_offset", "uint32_t", sg_in_off)
+    emit_array("slm_sg_out_offset", "uint32_t", sg_out_off)
+    emit_array("slm_sg_wts_region", "uint32_t", sg_w_reg)
+    emit_array("slm_sg_fm_in_region", "uint32_t", sg_in_reg)
+    emit_array("slm_sg_fm_out_region", "uint32_t", sg_out_reg)
+    emit_array("slm_sg_scratch_region", "uint32_t", sg_scr_reg)
+    emit_array("slm_sg_scratch_size", "uint32_t", sg_scratch)
+    emit_array("slm_ms_arr", "int64_t", ms_arr)
+    emit_array("slm_sv_arr", "int64_t", sv_arr)
     w("")
     w("#endif /* SLM_FWD_CONST_H */")
     with open(path, "w", encoding="utf-8") as f:

@@ -81,11 +81,6 @@ def round_div(a, b):
     return (2 * int(a) + int(b)) // (2 * int(b))
 
 
-def _q16_of(x):
-    """float -> Q16 integer, round-half-up (the C uses the same convention)."""
-    return np.floor(np.asarray(x, dtype=np.float64) * Q16 + 0.5).astype(np.int64)
-
-
 # ---------------------------------------------------------------------------
 # LUTs
 # ---------------------------------------------------------------------------
@@ -189,12 +184,19 @@ def dequant_i8_to_q16(q, qout, zp):
 # Weights (M85-side tables: wte/wpe/LN + the int8 NPU matmul weights)
 # ---------------------------------------------------------------------------
 class Weights:
-    def __init__(self, blob_path, manifest_path):
+    def __init__(self, blob_path, manifest_path, ckpt_path=None):
         with open(blob_path, "rb") as f:
             self.blob = np.frombuffer(f.read(), dtype=np.uint8)
         with open(manifest_path, encoding="utf-8") as f:
             self.man = json.load(f)
         self.regions = self.man["regions"]
+        self._sd = None
+        if ckpt_path:
+            import torch
+            sd = torch.load(ckpt_path, map_location="cpu")
+            if isinstance(sd, dict) and "state_dict" in sd and isinstance(sd["state_dict"], dict):
+                sd = sd["state_dict"]
+            self._sd = {k: v.numpy().astype(np.float32) for k, v in sd.items()}
 
     def _sl(self, off, size):
         return self.blob[off:off + size].view(np.int8).copy()
@@ -210,24 +212,51 @@ class Weights:
                 r["scale"], r["zero_point"])
 
     def ln_params(self):
+        """17 (gamma, beta) pairs as int64 Q16 -- the blob stores them exactly
+        that way (extract_slm_weights.py converts with floor(v*2^16+0.5))."""
         r = self.regions["ln"]
-        flat = self.blob[r["offset"]:r["offset"] + r["size"]].view(np.float32)
+        flat = self.blob[r["offset"]:r["offset"] + r["size"]].view(np.int32)
         out = []
         i = 0
         for _ in range(N_LAYERS * 2):
-            out.append((flat[i:i + HIDDEN].copy(), flat[i + HIDDEN:i + 2 * HIDDEN].copy()))
+            out.append((flat[i:i + HIDDEN].astype(np.int64),
+                        flat[i + HIDDEN:i + 2 * HIDDEN].astype(np.int64)))
             i += 2 * HIDDEN
-        out.append((flat[i:i + HIDDEN].copy(), flat[i + HIDDEN:i + 2 * HIDDEN].copy()))
+        out.append((flat[i:i + HIDDEN].astype(np.int64),
+                    flat[i + HIDDEN:i + 2 * HIDDEN].astype(np.int64)))
         return out
 
+    @staticmethod
+    def _ckpt_key(layer, role):
+        """Checkpoint key for an NPU matmul weight the simulator models."""
+        if role in ("q_proj", "k_proj", "v_proj"):
+            return f"transformer.h.{layer}.attn.attention.{role}.weight"
+        if role == "out_proj":
+            return f"transformer.h.{layer}.attn.attention.out_proj.weight"
+        if role == "out_proj_bias":
+            return f"transformer.h.{layer}.attn.attention.out_proj.bias"
+        if role == "c_fc_w":
+            return f"transformer.h.{layer}.mlp.c_fc.weight"
+        if role == "c_fc_b":
+            return f"transformer.h.{layer}.mlp.c_fc.bias"
+        if role == "c_proj_w":
+            return f"transformer.h.{layer}.mlp.c_proj.weight"
+        if role == "c_proj_b":
+            return f"transformer.h.{layer}.mlp.c_proj.bias"
+        raise KeyError(role)
+
     def npu_weight(self, layer, role):
-        for e in self.regions["npu_weights"]["index"]:
-            if e["layer"] == layer and e["role"] == role:
-                shape = e["shape"] if e["shape"] else [1]
-                n = int(np.prod(shape))
-                return (self._sl(e["offset"], n).astype(np.int32).reshape(shape),
-                        e["scale"], e["zero_point"])
-        raise KeyError((layer, role))
+        """Per-tensor int8 quantisation of the checkpoint weight an NPU subgraph
+        consumes.  The master blob holds the REAL Vela-packed weights (opaque);
+        the simulator models the matmul in float from the same quantisation
+        policy the TFLiteConverter applies, so (q, scale, zp) here equals what
+        the NPU sees (up to the converter's own PTQ choices, <= 1 LSB)."""
+        if self._sd is None:
+            raise RuntimeError("npu_weight() needs a checkpoint (pass ckpt_path)")
+        from build_slm_npu import asym_quant_i8
+        arr = self._sd[self._ckpt_key(layer, role)]
+        q, scale, zp = asym_quant_i8(arr)
+        return q.astype(np.int32).reshape(arr.shape), scale, zp
 
 
 # ---------------------------------------------------------------------------
@@ -309,7 +338,9 @@ class Runtime:
         self.W = W
         self.Q = Q
         self.eps_int = eps_int
-        self.ln = [(_q16_of(g), _q16_of(b)) for (g, b) in W.ln_params()]
+        # LN gamma/beta arrive as Q16 integers straight from the blob (the
+        # extractor converts them with the same floor(v*2^16+0.5) rounding).
+        self.ln = W.ln_params()
         # Embedding tables dequantised to Q16 with the SAME integer dequant the
         # M85 uses (rshift_round((q-zp)*qout, 16)); qout = round(scale*2**32).
         wte_q, s, zp = W.wte()
@@ -503,6 +534,10 @@ def check_ops():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tokens", type=int, default=48)
+    ap.add_argument("--ckpt", default=os.path.join(TS_DIR, "pytorch_model.bin"),
+                    help="PyTorch checkpoint: the NPU matmul weights the "
+                         "simulator models are quantised from it (the blob's "
+                         "NPU regions are Vela-packed / opaque)")
     ap.add_argument("--check-ops", action="store_true",
                     help="run op-level faithfulness checks and exit")
     args = ap.parse_args()
@@ -512,7 +547,8 @@ def main():
         return
 
     W = Weights(os.path.join(ON_TARGET, "slm_weights.bin"),
-                os.path.join(ON_TARGET, "slm_manifest.json"))
+                os.path.join(ON_TARGET, "slm_manifest.json"),
+                ckpt_path=args.ckpt)
     Q = NpuQuant(os.path.join(NPU_DIR, "npu_manifest.json"))
     eps_int = round(LN_EPS * (1 << 32))
     vec = parse_vectors_header(VECTORS_H)

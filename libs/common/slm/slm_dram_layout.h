@@ -88,30 +88,41 @@ extern "C" {
 #define SLM_SZ_WPE           (SLM_MAX_CTX * SLM_HIDDEN)
 /* LayerNorm parameters.  Each LN has gamma + beta, SLM_HIDDEN each.  There are
  * 2 per layer (ln_1, ln_2) + 1 final (ln_f) = 2*8 + 1 = 17 LNs.  Stored as
- * int32 (Q-format decided by the forward loop; the layout only reserves bytes). */
+ * int32 Q16 (value = int * 2^-16; the extractor converts from the fp32
+ * checkpoint with floor(v * 2^16 + 0.5), the same rounding as the host
+ * simulator's _q16_of). */
 #define SLM_SZ_LN_ONE        (2u * SLM_HIDDEN * sizeof(int32_t))   /* one LN: g+b */
 #define SLM_SZ_LN_ALL        (SLM_N_LAYERS * 2 * SLM_SZ_LN_ONE + SLM_SZ_LN_ONE)
+
+/* --- Integer LUT geometry (GELU tanh + softmax exp) ------------------- */
+/* THE geometry of the two LUTs the forward loop consumes; mirrored exactly by
+ * models/sim_forward_int.py (which generates the table VALUES) and by the LUT
+ * regions below (which reserve their storage).  slm_fwd.h uses these macros. */
+#define SLM_SC_FRAC        8u    /* attention scores: Q8 integers           */
+#define SLM_FRAC_EXP       24u   /* softmax exp: 1.0 == 2^24               */
+#define SLM_EXP_RANGE      96u   /* true score diff beyond -96 -> exp < 1 LSB */
+#define SLM_EXP_OFF        (SLM_EXP_RANGE * (1u << SLM_SC_FRAC))  /* 24576 */
+#define SLM_EXP_LUT_LEN    (SLM_EXP_OFF + 1u)                    /* 24577 */
+#define SLM_SZ_EXP_LUT     (SLM_EXP_LUT_LEN * sizeof(int32_t))    /* 98308 B */
+#define SLM_TANH_A         8      /* GELU tanh LUT clamp: +-8.0 (Q16 2^19) */
+#define SLM_TANH_STEPS     1024
+#define SLM_SZ_TANH_LUT    ((SLM_TANH_STEPS + 1u) * sizeof(int32_t)) /* 4100 B */
 
 /* --- NPU weight blocks (opaque, Vela-packed) ------------------------- */
 /* Per-layer matmul weights the Ethos-U85 subgraphs stream: q/k/v (3x hidden x
  * hidden), o (hidden x hidden + bias), fc1 (mlp x hidden + bias), fc2
- * (hidden x mlp + bias).  Vela packs these into its own tiled layout; the
- * reservation below is an upper bound on the UNPACKED int8 bytes so the budget
- * is honest before the subgraphs are compiled.  Filled by the Phase 4 NPU
- * subgraph build (increment 3); left as a fixed reservation here so the rest of
- * the map does not move when it lands. */
-#define SLM_SZ_LAYER_MATMUL_UNPACKED \
-    (3u * SLM_HIDDEN * SLM_HIDDEN          /* q,k,v            */ + \
-     SLM_HIDDEN * SLM_HIDDEN               /* o weight          */ + \
-     SLM_HIDDEN                            /* o bias            */ + \
-     SLM_MLP * SLM_HIDDEN                  /* fc1 weight        */ + \
-     SLM_MLP                               /* fc1 bias          */ + \
-     SLM_HIDDEN * SLM_MLP                  /* fc2 weight        */ + \
-     SLM_HIDDEN)                            /* fc2 bias          */
-#define SLM_SZ_NPU_WEIGHTS   (SLM_N_LAYERS * SLM_SZ_LAYER_MATMUL_UNPACKED)
-/* lm_head (tied wte) as an NPU subgraph: worst case one more full wte's worth of
- * weights.  Reserved so the budget covers it from day one. */
-#define SLM_SZ_NPU_LMHEAD    (SLM_VOCAB * SLM_HIDDEN)
+ * (hidden x mlp + bias).  Vela packs these into its own tiled layout.  The
+ * reservations below are the MEASURED Vela 5.2.0 / ethos-u85-128 packed totals
+ * of the 33-subgraph build (models/build_slm_npu.py, 24 Dec):
+ *   per-layer subgraphs (32): qkv 112,800 + out 37,392 + fc1 151,200 +
+ *                            fc2 130,704            = 432,096 B
+ *   lm_head (64 -> 50257, tied wte)                 = 3,719,648 B
+ * They are NOT derivable from the architecture constants (Vela tiles/pads its
+ * own way), so they are measured facts: models/extract_slm_weights.py fails
+ * loudly if a rebuild changes any packed size -- update these two constants
+ * (and re-emit slm_fwd_const.h) when that happens. */
+#define SLM_SZ_NPU_WEIGHTS   432096u   /* 32 per-layer subgraphs, packed */
+#define SLM_SZ_NPU_LMHEAD    3719648u  /* lm_head subgraph, packed       */
 /* Ethos-U85 command streams: one per matmul subgraph (8 layers x {qkv,o,fc1,fc2}
  * + lm_head = 33).  Upper bound on stream bytes; w1_test's whole stream was
  * ~300 B, so this is generous. */
@@ -149,7 +160,9 @@ extern "C" {
 #define SLM_OFF_WTE           0x00000000UL
 #define SLM_OFF_WPE           _SLM_ALIGNUP(SLM_OFF_WTE + SLM_SZ_WTE)
 #define SLM_OFF_LN            _SLM_ALIGNUP(SLM_OFF_WPE + SLM_SZ_WPE)
-#define SLM_OFF_NPU_WEIGHTS   _SLM_ALIGNUP(SLM_OFF_LN  + SLM_SZ_LN_ALL)
+#define SLM_OFF_EXP_LUT       _SLM_ALIGNUP(SLM_OFF_LN + SLM_SZ_LN_ALL)
+#define SLM_OFF_TANH_LUT      _SLM_ALIGNUP(SLM_OFF_EXP_LUT + SLM_SZ_EXP_LUT)
+#define SLM_OFF_NPU_WEIGHTS   _SLM_ALIGNUP(SLM_OFF_TANH_LUT + SLM_SZ_TANH_LUT)
 #define SLM_OFF_NPU_LMHEAD    _SLM_ALIGNUP(SLM_OFF_NPU_WEIGHTS + SLM_SZ_NPU_WEIGHTS)
 #define SLM_OFF_CMDSTREAM     _SLM_ALIGNUP(SLM_OFF_NPU_LMHEAD + SLM_SZ_NPU_LMHEAD)
 #define SLM_OFF_KV_CACHE      _SLM_ALIGNUP(SLM_OFF_CMDSTREAM + SLM_SZ_CMDSTREAM_MAX)
@@ -168,7 +181,11 @@ extern "C" {
 _Static_assert(SLM_DRAM_BUDGET <= SLM_DRAM_WINDOW,
                "SLM DRAM layout exceeds the 512 MiB DDR4 window");
 _Static_assert(SLM_OFF_WPE >= SLM_OFF_WTE + SLM_SZ_WTE, "WTE/WPE overlap");
-_Static_assert(SLM_OFF_NPU_WEIGHTS >= SLM_OFF_LN + SLM_SZ_LN_ALL, "LN/NPU overlap");
+_Static_assert(SLM_OFF_EXP_LUT >= SLM_OFF_LN + SLM_SZ_LN_ALL, "LN/EXP-LUT overlap");
+_Static_assert(SLM_OFF_TANH_LUT >= SLM_OFF_EXP_LUT + SLM_SZ_EXP_LUT,
+               "EXP/TANH-LUT overlap");
+_Static_assert(SLM_OFF_NPU_WEIGHTS >= SLM_OFF_TANH_LUT + SLM_SZ_TANH_LUT,
+               "TANH-LUT/NPU overlap");
 _Static_assert(SLM_OFF_KV_CACHE >= SLM_OFF_CMDSTREAM + SLM_SZ_CMDSTREAM_MAX,
                "cmdstream/KV overlap");
 

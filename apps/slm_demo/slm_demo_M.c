@@ -41,7 +41,17 @@
  *       feature maps/scratch stay in shared SRAM.  Two command-fetch variants
  *       ([7a] SRAM copy, [7b] DRAM) for attribution, then a PMU + M85-DWT
  *       benchmark of [7b].  Requires the per-model test vectors
- *       (MODEL_VECTORS_HEADER, mandatory).
+ *       (MODEL_VECTORS_HEADER, mandatory).  Skipped when the compiled-in
+ *       vectors are the LLM token format (no MODEL_TEST_COUNT).
+ *   [8] Phase 4 -- on-target TinyStories-1M generation: streams the master
+ *       weight blob (slm_weights.bin, laid out exactly as slm_dram_layout.h)
+ *       SD -> DRAM, verifies size + CRC32, then runs the M85 integer forward
+ *       loop (libs/common/slm/slm_fwd.c) with the Ethos-U85 executing the 33
+ *       matmul subgraphs, generating LLM_GEN_TOKENS tokens per LLM prompt and
+ *       printing them against the host reference streams (llm_expected_tokens;
+ *       coherence is judged by fluency, not token-exact match).  Requires the
+ *       LLM token vectors (MODEL=tinystories_1m_dynamic) and the blob on the
+ *       card at 0:/models/SLM_WTS.BIN; skipped informationally otherwise.
  *   [5] Cleanup: unlink everything created, verify the files are gone and
  *       (if this run created /models and it is now empty) remove it.  The
  *       card is left exactly as it was found.
@@ -76,6 +86,16 @@
  * header is missing). */
 #ifdef MODEL_VECTORS_HEADER
 #include MODEL_VECTORS_HEADER
+#endif
+
+/* Phase 4 ([8]): the M85 integer forward loop (libs/common/slm/slm_fwd.c, a
+ * bit-exact port of models/sim_forward_int.py) and the master-blob identity
+ * (models/extract_slm_weights.py -> slm_blob_info.h).  LLM_PROMPT_COUNT is
+ * defined only by the LLM token vector header (tinystories_1m_dynamic.h), so
+ * section [8] compiles in exactly when the build carries those vectors. */
+#ifdef LLM_PROMPT_COUNT
+#include "slm_blob_info.h"
+#include "slm_fwd.h"
 #endif
 
 #ifndef DRAM_BASE
@@ -1803,6 +1823,7 @@ static uint64_t u85_pmu_cycles(void)
 }
 
 /* Largest |NPU - reference| over the output tensor, in LSB. */
+#ifdef MODEL_TEST_COUNT
 static uint32_t npu_output_max_diff(const volatile int8_t *got,
 				    const int8_t *expected, uint32_t count)
 {
@@ -1819,7 +1840,6 @@ static uint32_t npu_output_max_diff(const volatile int8_t *got,
 	return worst;
 }
 
-#ifdef MODEL_VECTORS_HEADER
 /*
  * Run every compiled-in test vector against the NPU with the current region
  * setup; prints one line per vector and returns the number that completed with
@@ -1889,7 +1909,7 @@ static uint32_t npu_verify_vectors(const char *tag, uint64_t qbase,
 	}
 	return pass;
 }
-#endif /* MODEL_VECTORS_HEADER */
+#endif /* MODEL_TEST_COUNT */
 
 /*
  * [7] Phase 2: run the SD-loaded model on the Ethos-U85 with the weights in
@@ -1912,8 +1932,10 @@ static uint32_t npu_verify_vectors(const char *tag, uint64_t qbase,
  */
 static int section7_npu_run(void)
 {
-#ifndef MODEL_VECTORS_HEADER
-	printf("M85: [7] skipped (built without MODEL_VECTORS_HEADER)\n");
+#ifndef MODEL_TEST_COUNT
+	printf("M85: [7] skipped (no MVL1 test vectors for MODEL=\"%s\"; "
+	       "this vector header is the LLM token format, not MVL1)\n",
+	       SLM_MODEL_NAME);
 	return 1;
 #else
 	const char *what = "7: NPU run (weights in DRAM)";
@@ -2240,8 +2262,403 @@ static int section7_npu_run(void)
 	}
 	fail_section(what);
 	return 0;
-#endif /* MODEL_VECTORS_HEADER */
+#endif /* MODEL_TEST_COUNT */
 }
+
+/* ======================================================================
+ * [8] Phase 4: on-target TinyStories-1M generation.
+ *
+ * The M85 integer forward loop (libs/common/slm/slm_fwd.c, bit-exact port of
+ * models/sim_forward_int.py) drives greedy decoding over the 33 Ethos-U85
+ * matmul subgraphs: the master blob (models/tinystories_1m/on_target/
+ * slm_weights.bin, laid out exactly as libs/common/slm/slm_dram_layout.h)
+ * streams SD -> DRAM at DRAM_BASE; the M85 keeps embedding / LayerNorm /
+ * scores / softmax / GELU in integer, the U85 runs qkv / o / fc1 / fc2 /
+ * lm_head.  Per NPU call: BASEP[weight_region] -> that subgraph's Vela-packed
+ * weights in DRAM (0-based convention), QBASE -> the command stream in DRAM
+ * (QCONFIG=1, the proven [7b] fetch path), feature-map arena in shared SRAM.
+ *
+ * Regression target: the LLM_* arrays of models/vectors/tinystories_1m_dynamic
+ * .h (compiled in via MODEL_VECTORS_HEADER; the Makefile errors out when
+ * missing).  The coherence bar is fluent English, NOT token-exact match vs the
+ * float host reference (greedy decoding is chaotic): the app prints the
+ * generated streams for host-side decode (models/bpe_reference.py) and reports
+ * match statistics; infrastructure errors (missing file, size, CRC32, NPU
+ * fault/timeout) fail the section.
+ *
+ * Card prerequisite: copy models/tinystories_1m/on_target/slm_weights.bin to
+ * the FAT32 card as 0:/models/SLM_WTS.BIN (8.3 name, FF_USE_LFN=0; override
+ * with -DSLMS8_WTS_FILE='"0:/models/NAME.BIN"').  Absent file -> informational
+ * skip, like section [6].
+ * ====================================================================== */
+#ifdef LLM_PROMPT_COUNT
+
+#ifndef SLM8_WTS_FILE
+#define SLM8_WTS_FILE	"0:/models/SLM_WTS.BIN"
+#endif
+
+/* U85 feature-map arena (region 1) in shared SRAM: the largest subgraph
+ * scratch is lm_head's 50,336 B (measured; npu_manifest.json).  Placed at
+ * SRAM_BASE+0x8000 so it cannot collide with section [7]'s window (cmd
+ * stream @+0x0, arena @+0x1000); shared SRAM is 128 KiB. */
+#define SLM8_ARENA_SRAM_OFF	0x8000UL
+#define SLM8_ARENA_SIZE		50336UL
+
+/* M85 forward-loop scratch, carved from the DRAM ACT_SCRATCH region (the
+ * 50,257-byte logit view is the SRAM arena itself, not carved here). */
+#define SLM8_SCRATCH_TOTAL \
+	(4u * SLM_HIDDEN * sizeof(int64_t) +	/* x, h, h2, attn	  */ \
+	 2u * SLM_MLP * sizeof(int64_t) +	/* fc1, gel		  */ \
+	 2u * SLM_MAX_CTX * sizeof(int64_t) +	/* scores, expq	  */ \
+	 SLM_MLP)				/* npu_in staging	  */
+_Static_assert(SLM8_SCRATCH_TOTAL <= SLM_SZ_ACT_SCRATCH,
+	       "section [8] scratch exceeds the ACT_SCRATCH reservation");
+
+typedef struct {
+	volatile int8_t *arena;	/* SRAM feature-map arena (region 1 base) */
+	uint32_t calls;
+	uint32_t faults;
+	uint32_t timeouts;
+} slm8_ctx_t;
+
+/* Platform NPU-invocation callback (slm_fwd.h contract).  slm_fwd.c has
+ * already quantised the input into f->npu_in; move it into the SRAM arena at
+ * the stream's IFM offset, run the subgraph, and leave the int8 output where
+ * the NPU wrote it (f->npu_out is a view of the arena -- no copy-back). */
+static int slm8_run_npu(const slm_sg_t *sg, const int8_t *in,
+			int8_t *out, void *user)
+{
+	slm8_ctx_t *ctx = (slm8_ctx_t *)user;
+	uint32_t nwords = sg->in_dim / 4u;
+	volatile uint32_t *dst =
+		(volatile uint32_t *)(uintptr_t)(ctx->arena + sg->in_offset);
+	const uint32_t *src = (const uint32_t *)(uintptr_t)in;
+	int rc;
+
+	(void)out;	/* the NPU writes the OFM straight into the arena */
+
+	/* Staging copy DRAM -> SRAM in 32-bit words: in_dim is always a
+	 * multiple of 4 (64/256) and in_offset 4-aligned, so word stores cover
+	 * the input exactly; word accesses are the reliable path for shared
+	 * SRAM (AGENTS.md, Problem 1). */
+	for (uint32_t i = 0; i < nwords; i++)
+		dst[i] = src[i];
+	__DSB();
+
+	/* Weight-region base for THIS subgraph: 0-based convention -- BASEP
+	 * points at the first weight byte (the stream's weight offsets start
+	 * at 0; the Phase 2 hang was pointing it at the image base). */
+	u85_write64(&U85_Base_Pointers->BASEP_ARRAY[sg->weight_region],
+		     (uint64_t)(uintptr_t)sg->wts);
+
+	rc = u85_exec((uint64_t)(uintptr_t)sg->cmd, sg->cmd_size);
+	ctx->calls++;
+
+	if (rc == 1) {
+		cache_invalidate((const void *)(uintptr_t)ctx->arena,
+				SLM8_ARENA_SIZE);
+		return 0;
+	}
+	if (rc == 0)
+		ctx->timeouts++;
+	else
+		ctx->faults++;
+	__DSB();
+	return (rc == 0) ? -2 : -3;	/* timeout / fault -> slm_fwd latches */
+}
+
+static int section8_generation(void)
+{
+	const char *what = "8: on-target generation";
+	uint8_t *win = (uint8_t *)(uintptr_t)SLM_LOAD_WIN_BASE;
+	volatile int8_t *arena =
+		(volatile int8_t *)(uintptr_t)(SRAM_BASE + SLM8_ARENA_SRAM_OFF);
+	uint32_t r_cyc = 0, r_bytes = 0;
+	FILINFO fno;
+	FRESULT fr;
+	uint32_t crc;
+
+	printf("M85: [8] on-target generation: %d prompts x %d tokens, blob "
+	       "%s, SRAM arena %lu B @ 0x%08lx\n",
+	       (int)LLM_PROMPT_COUNT, (int)LLM_GEN_TOKENS, SLM8_WTS_FILE,
+	       (unsigned long)SLM8_ARENA_SIZE,
+	       (unsigned long)(uintptr_t)arena);
+
+	/* ---- card file ---- */
+	fr = f_stat(SLM8_WTS_FILE, &fno);
+	if (fr != FR_OK) {
+		printf("M85: [8] %s not on card (%s) - on-target generation "
+		       "skipped (informational).  To enable: copy "
+		       "models/tinystories_1m/on_target/slm_weights.bin to the "
+		       "FAT32 card as %s (8.3 names only)\n",
+		       SLM8_WTS_FILE, sdio_fr_name(fr), SLM8_WTS_FILE);
+		return 1;
+	}
+	if ((uint32_t)fno.fsize != SLM8_BLOB_SIZE) {
+		printf("M85: [8] %s is %lu bytes, expected %lu (SLM8_BLOB_SIZE)"
+		       " ... UNEXPECTED\n", SLM8_WTS_FILE,
+		       (unsigned long)fno.fsize,
+		       (unsigned long)SLM8_BLOB_SIZE);
+		fail_section(what);
+		return 0;
+	}
+
+	/* ---- SD -> DRAM (the Phase 1 path: fixed ofs += br chunk loop) ---- */
+	fr = stream_file_to_window(SLM8_WTS_FILE, win, SLM8_BLOB_SIZE,
+				   &r_cyc, &r_bytes);
+	if (fr != FR_OK || r_bytes != SLM8_BLOB_SIZE) {
+		printf("M85: [8] streamed read %s ... (%s, %u/%lu bytes)\n",
+		       SLM8_WTS_FILE, sdio_fr_name(fr), (unsigned)r_bytes,
+		       (unsigned long)SLM8_BLOB_SIZE);
+		fail_section(what);
+		return 0;
+	}
+	report_rate("[8] SD->DRAM load (master blob)", r_bytes, r_cyc);
+
+	/* ---- integrity: CRC32 with zlib semantics (same as crc32_bytes
+	 * chaining in the MVL1 paths) ---- */
+	crc = crc32_bytes(0xFFFFFFFFUL, win, SLM8_BLOB_SIZE)
+		^ 0xFFFFFFFFUL;
+	if (crc != SLM8_BLOB_CRC32) {
+		printf("M85: [8] blob CRC32 ... MISMATCH (got 0x%08lx, "
+		       "expected 0x%08lx)\n", (unsigned long)crc,
+		       (unsigned long)SLM8_BLOB_CRC32);
+		fail_section(what);
+		return 0;
+	}
+	printf("M85: [8] blob CRC32 0x%08lx OK (sha256 %s)\n",
+	       (unsigned long)crc, SLM8_BLOB_SHA256);
+
+	/* ---- forward-loop tables ---- */
+	static slm_sg_t sg8[SLM_N_SUBGRAPHS];
+	static slm_bnd_t bnd8[SLM_N_SUBGRAPHS];
+	static int32_t gen[LLM_GEN_TOKENS];
+	slm_fwd_t f;
+	memset(&f, 0, sizeof f);
+
+	f.wte = (const int8_t *)(uintptr_t)SLM_ABS(SLM_OFF_WTE);
+	f.wpe = (const int8_t *)(uintptr_t)SLM_ABS(SLM_OFF_WPE);
+	f.ln = (const int32_t *)(uintptr_t)SLM_ABS(SLM_OFF_LN);
+	f.exp_lut = (const int32_t *)(uintptr_t)SLM_ABS(SLM_OFF_EXP_LUT);
+	f.tanh_lut = (const int32_t *)(uintptr_t)SLM_ABS(SLM_OFF_TANH_LUT);
+	f.MS = slm_ms_arr;
+	f.SV = slm_sv_arr;
+
+	/* M85 scratch carved from the DRAM ACT_SCRATCH region; every int64
+	 * carve stays 8-byte aligned (region base is 256-aligned, each carve
+	 * so far is a multiple of 8). */
+	uint8_t *scr = (uint8_t *)(uintptr_t)SLM_ABS(SLM_OFF_ACT_SCRATCH);
+	uint32_t so = 0;
+	f.x = (int64_t *)(uintptr_t)(scr + so);
+	so += SLM_HIDDEN * sizeof(int64_t);
+	f.h = (int64_t *)(uintptr_t)(scr + so);
+	so += SLM_HIDDEN * sizeof(int64_t);
+	f.h2 = (int64_t *)(uintptr_t)(scr + so);
+	so += SLM_HIDDEN * sizeof(int64_t);
+	f.attn = (int64_t *)(uintptr_t)(scr + so);
+	so += SLM_HIDDEN * sizeof(int64_t);
+	f.fc1 = (int64_t *)(uintptr_t)(scr + so);
+	so += SLM_MLP * sizeof(int64_t);
+	f.gel = (int64_t *)(uintptr_t)(scr + so);
+	so += SLM_MLP * sizeof(int64_t);
+	f.scores = (int64_t *)(uintptr_t)(scr + so);
+	so += SLM_MAX_CTX * sizeof(int64_t);
+	f.expq = (int64_t *)(uintptr_t)(scr + so);
+	so += SLM_MAX_CTX * sizeof(int64_t);
+	f.npu_in = (int8_t *)(uintptr_t)(scr + so);
+	so += SLM_MLP;
+	/* KV cache: layer-major, K block then V block, rows = positions. */
+	f.K = (int8_t *)(uintptr_t)SLM_ABS(SLM_OFF_KV_CACHE);
+	f.V = f.K + SLM_N_LAYERS * SLM_MAX_CTX * SLM_HIDDEN;
+
+	uint32_t fm_region = 0;
+	int fm_uniform = 1;
+	int out_off_uniform = 1;
+	uint64_t total_macs = 0;
+	for (uint32_t i = 0; i < SLM_N_SUBGRAPHS; i++) {
+		sg8[i].cmd = (const uint8_t *)(uintptr_t)slm_sg_cmd_addr[i];
+		sg8[i].cmd_size = slm_sg_cmd_size[i];
+		sg8[i].wts = (const uint8_t *)(uintptr_t)slm_sg_wts_addr[i];
+		sg8[i].weight_region = slm_sg_wts_region[i];
+		sg8[i].input_region = slm_sg_fm_in_region[i];
+		sg8[i].output_region = slm_sg_fm_out_region[i];
+		sg8[i].scratch_region = slm_sg_scratch_region[i];
+		sg8[i].in_dim = slm_sg_in_dim[i];
+		sg8[i].out_dim = slm_sg_out_dim[i];
+		sg8[i].in_offset = slm_sg_in_offset[i];
+		sg8[i].out_offset = slm_sg_out_offset[i];
+		bnd8[i].qin = slm_bnd_qin[i];
+		bnd8[i].zp_in = slm_bnd_zp_in[i];
+		bnd8[i].qout = slm_bnd_qout[i];
+		bnd8[i].zp_out = slm_bnd_zp_out[i];
+		total_macs += (uint64_t)sg8[i].in_dim * sg8[i].out_dim;
+
+		if (sg8[i].in_dim > SLM_MLP ||
+		    sg8[i].in_offset + sg8[i].in_dim > SLM8_ARENA_SIZE ||
+		    sg8[i].out_offset + sg8[i].out_dim > SLM8_ARENA_SIZE) {
+			printf("M85: [8] subgraph %u does not fit the SRAM "
+			       "arena (in %lu+%lu, out %lu+%lu, arena %lu)\n",
+			       (unsigned)i, (unsigned long)sg8[i].in_offset,
+			       (unsigned long)sg8[i].in_dim,
+			       (unsigned long)sg8[i].out_offset,
+			       (unsigned long)sg8[i].out_dim,
+			       (unsigned long)SLM8_ARENA_SIZE);
+			fail_section(what);
+			return 0;
+		}
+		if (i == 0) {
+			fm_region = sg8[i].input_region;
+		} else if (sg8[i].input_region != fm_region ||
+			   sg8[i].output_region != fm_region ||
+			   sg8[i].scratch_region != fm_region ||
+			   sg8[i].out_offset != sg8[0].out_offset) {
+			fm_uniform = 0;
+		}
+	}
+	f.sg = sg8;
+	f.bnd = bnd8;
+	/* f->npu_out is a view of the SRAM arena: the NPU writes every OFM at
+	 * region+out_offset; the single view requires uniform out_offset. */
+	f.npu_out = (int8_t *)(uintptr_t)(arena + sg8[0].out_offset);
+	if (!fm_uniform) {
+		printf("M85: [8] subgraph feature-map regions/out_offsets are "
+		       "not uniform - the single SRAM arena view does not apply\n");
+		fail_section(what);
+		return 0;
+	}
+	printf("M85: [8] %u subgraphs, %llu MACs/token, feature-map region %lu, "
+	       "weights/cmd in DRAM, arena in SRAM\n",
+	       (unsigned)SLM_N_SUBGRAPHS, (unsigned long long)total_macs,
+	       (unsigned long)fm_region);
+
+	/* ---- NPU init (same arrangement as the proven [7b]: weights via the
+	 * EXT port, feature maps via the SRAM port, command fetch from DRAM) ---- */
+	U85_Base->CMD = U85_CMD_CE_Msk;
+	U85_Base->RESET = 0U;
+	if (!u85_wait_reset_done()) {
+		printf("M85: [8] U85 soft reset ... TIMEOUT\n");
+		fail_section(what);
+		return 0;
+	}
+	U85_Base->CMD = U85_CMD_CE_Msk;
+	U85_Base->MEM_ATTR0 = U85_MEM_ATTR_SRAM;
+	U85_Base->MEM_ATTR1 = U85_MEM_ATTR_EXT;
+	U85_Base->MEM_ATTR2 = U85_MEM_ATTR_EXT;
+	U85_Base->MEM_ATTR3 = U85_MEM_ATTR_EXT;
+	U85_Base->QCONFIG = 1U;		/* cmd fetch via EXT port (DRAM) */
+	U85_Base->REGIONCFG = 0x1U;	/* region 0 (weights) -> EXT port */
+	U85_Base->AXI_SRAM = U85_AXI_SRAM_DEFAULT;
+	U85_Base->AXI_EXT = U85_AXI_EXT_DEFAULT;
+	u85_write64(&U85_Base_Pointers->BASEP_ARRAY[fm_region],
+		     (uint64_t)(uintptr_t)arena);
+
+	/* ---- greedy generation ---- */
+	slm8_ctx_t ctx;
+	ctx.arena = arena;
+	ctx.calls = 0;
+	ctx.faults = 0;
+	ctx.timeouts = 0;
+	f.run_npu = slm8_run_npu;
+	f.run_npu_user = &ctx;
+
+	uint64_t total_steps = 0;
+	uint64_t total_cyc = 0;
+	int infra_fail = 0;
+	for (uint32_t p = 0; p < LLM_PROMPT_COUNT; p++) {
+		uint32_t poff = (uint32_t)llm_prompt_offsets[p];
+		uint32_t plen = (uint32_t)llm_prompt_offsets[p + 1] - poff;
+		uint32_t eoff = (uint32_t)llm_expected_offsets[p];
+		uint32_t steps = plen + LLM_GEN_TOKENS - 1;
+		uint32_t cyc0 = DWT->CYCCNT;
+		uint32_t match = 0, first_div = LLM_GEN_TOKENS;
+
+		slm_fwd_reset(&f);
+		int32_t last = -1;
+		for (uint32_t i = 0; i < plen; i++)
+			last = slm_fwd_step(&f, llm_prompt_tokens[poff + i]);
+		gen[0] = last;
+		for (uint32_t t = 1; t < LLM_GEN_TOKENS; t++)
+			gen[t] = last = slm_fwd_step(&f, gen[t - 1]);
+		uint32_t cyc = DWT->CYCCNT - cyc0;
+		total_steps += steps;
+		total_cyc += cyc;
+
+		for (uint32_t t = 0; t < LLM_GEN_TOKENS; t++) {
+			if (gen[t] == llm_expected_tokens[eoff + t])
+				match++;
+			else if (first_div == LLM_GEN_TOKENS)
+				first_div = t;
+		}
+		printf("M85: [8] prompt %u (%u tokens): %u/%d match vs the "
+		       "host reference, first divergence at %u; %lu cycles/step "
+		       "(%lu.%03lu ms @ %lu Hz)\n",
+		       (unsigned)p, (unsigned)plen, (unsigned)match,
+		       (int)LLM_GEN_TOKENS, (unsigned)first_div,
+		       (unsigned long)(cyc / steps),
+		       (unsigned long)((uint64_t)cyc / steps / M85_CLOCK_HZ),
+		       (unsigned long)(((uint64_t)cyc / steps * 1000u)
+				      / M85_CLOCK_HZ % 1000u),
+		       (unsigned long)M85_CLOCK_HZ);
+		printf("M85: [8]   gen[%u]=", (unsigned)p);
+		for (uint32_t t = 0; t < LLM_GEN_TOKENS; t++)
+			printf("%s%d", t ? "," : "", (int)gen[t]);
+		printf("\nM85: [8]   exp[%u]=", (unsigned)p);
+		for (uint32_t t = 0; t < LLM_GEN_TOKENS; t++)
+			printf("%s%d", t ? "," : "",
+			       (int)llm_expected_tokens[eoff + t]);
+		printf("\n");
+
+		if (f.err) {
+			printf("M85: [8] prompt %u: forward loop latched "
+			       "err=%d (first NPU failure)\n", (unsigned)p,
+			       (int)f.err);
+			infra_fail = 1;
+			/* keep generating: the remaining prompts localise the
+			 * failure the same way (platform error path) */
+		}
+	}
+
+	if (f.err || ctx.faults || ctx.timeouts) {
+		printf("M85: [8] NPU failures: latched err=%d, faults=%lu, "
+		       "timeouts=%lu of %lu calls\n", (int)f.err,
+		       (unsigned long)ctx.faults,
+		       (unsigned long)ctx.timeouts,
+		       (unsigned long)ctx.calls);
+		fail_section(what);
+		return 0;
+	}
+	if (infra_fail) {
+		fail_section(what);
+		return 0;
+	}
+	uint64_t total_mac_work = total_macs * total_steps;
+	uint64_t cpm_x1000 = total_mac_work ?
+		(total_cyc * 1000u) / total_mac_work : 0u;
+	uint64_t mmac_x1000 = total_cyc ?
+		(total_mac_work * M85_CLOCK_HZ) / total_cyc / 1000u : 0u;
+
+	printf("M85: [8] %lu NPU calls, %llu steps, %llu.%03llu cycles/MAC "
+	       "(%llu.%03llu MMAC/s wall @ %lu MHz)\n",
+	       (unsigned long)ctx.calls, (unsigned long long)total_steps,
+	       (unsigned long long)(cpm_x1000 / 1000u),
+	       (unsigned long long)(cpm_x1000 % 1000u),
+	       (unsigned long long)(mmac_x1000 / 1000u),
+	       (unsigned long long)(mmac_x1000 % 1000u),
+	       (unsigned long)(M85_CLOCK_HZ / 1000000UL));
+	pass_section(what);
+	return 1;
+}
+
+#else  /* !LLM_PROMPT_COUNT */
+
+static int section8_generation(void)
+{
+	printf("M85: [8] skipped (the compiled-in vectors are not the LLM token "
+	       "format; build with MODEL=tinystories_1m_dynamic)\n");
+	return 1;
+}
+
+#endif /* LLM_PROMPT_COUNT */
 
 /*
  * [5] Cleanup: unlink everything this run created, verify the files are
@@ -2395,6 +2812,7 @@ int main(void)
 		section4_real_model();
 		section6_card_model();
 		section7_npu_run();
+		section8_generation();
 		section5_cleanup();
 	} else {
 		printf("M85: [1-7] skipped (mount failed; nothing was "
