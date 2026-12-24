@@ -284,6 +284,8 @@ stay below `MODEL_FLASH_BASE` (`0x008000`) if you want to append a model to it.
 | `u85_tests` | Scratchpad for direct Ethos-U85 register pokes (ID, PMU, queue base/size, `BASEP_ARRAY` with hard-coded addresses). |
 | `u85_control` | Ethos-U85 control path: ID and soft reset, memory attributes, regions, `BASEP_ARRAY`, a hand-built DMA command stream and repeated launches. |
 | `u85_model` | End-to-end ML: reads a Vela model image from flash, checks header and CRC32, runs the command stream on the NPU and verifies every test vector; then benchmarks. |
+| `bpe_check` | FW-LLM-001 Phase 4: the M85 byte-level BPE tokenizer (`libs/common/bpe/`) cross-checked token-for-token against the Python reference (`models/bpe_reference.py`) on a 24-string corpus including a 32 KiB training-text sample. Tokenizer tables load SD-hosted (`/models/TINYTOK.BIN`). Passes 24/24, 0 mismatches; part of the regression script. |
+| `slm_demo` | FW-LLM-001 SLM demonstrator: the TinyStories-1M pipeline on target — SD→DRAM model load (`MVL1` round-trip, CRC32), NPU execution with weights fetched from DRAM, and (Phase 4, in progress) the partitioned TinyStories-1M forward loop. Sections [0]–[7] plus D1–D10 diagnostics. |
 | `reset_control` | SYSCTRL reset sequencing: CPUWAIT, M85 and R5 local resets, software system reset and watchdog reset, with an MHU handshake across each reboot. Not part of the default regression: it relies on boot-ROM behaviour the current FPGA image does not provide (`--include-reset-control` to try it). |
 
 `bus_access`, `u85_tests` and `sram_tests` are still the least-exercised apps;
@@ -341,10 +343,17 @@ See [`models/README.md`](models/README.md) for the Vela knobs and
 [`apps/u85_model/README.md`](apps/u85_model/README.md) for the image format,
 memory layout and expected output.
 
-The `models/` directory also holds the FW-LLM-001 SLM demonstrator set
-(`tinystories_1m_dynamic.tflite` + tokenizer artefacts + partition spec),
-which deliberately does **not** go through the Vela raw flow above — see
-[`models/README.md`](models/README.md) ("Model choice:
+The `models/` directory also holds the FW-LLM-001 SLM demonstrator set: the
+TinyStories-1M converter (`create_tinystories_tflite.py`), the shipped dynamic
+variant (`tinystories_1m_dynamic.tflite`, host reference), the partition spec,
+the BPE reference encoder and its generated tables, the on-target weight
+extractor (`extract_slm_weights.py` → the DRAM layout in
+`libs/common/slm/slm_dram_layout.h`) and the reference vectors
+(`models/vectors/tinystories_1m_dynamic.h`). The large source artefacts
+(checkpoint, training sample, tokenizer files) are fetch-not-commit:
+`python tools/fetch_tinystories.py` pulls them and `PROVENANCE.txt` verifies
+the SHA-256s. This set deliberately does **not** go through the Vela raw flow
+above — see [`models/README.md`](models/README.md) ("Model choice:
 tinystories_1m_dynamic") and
 [`plans/fw_llm_001_slm_demonstrator.md`](plans/fw_llm_001_slm_demonstrator.md).
 

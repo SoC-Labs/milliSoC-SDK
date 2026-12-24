@@ -189,8 +189,16 @@ ifeq ($(TESTNAME),slm_demo)
   endif
   APP_DEFINES += -I$(MODEL_VECTORS_DIR) \
                  -DMODEL_VECTORS_HEADER='"$(MODEL).h"'
+  # Phase 4: the M85 integer forward-loop library (libs/common/slm/slm_fwd.c,
+  # a bit-exact port of models/sim_forward_int.py).  It needs the generated
+  # fixed-point constants header (models/build_slm_npu.py) as a prerequisite
+  # so a regen triggers a rebuild (the usual stale-object trap).
+  APP_EXTRA_M_SRCS += $(SOFTWARE_DIR)/libs/common/slm/slm_fwd.c
+  APP_DEFINES += -I$(SOFTWARE_DIR)/libs/common/slm \
+                 -I$(MODEL_DIR)/tinystories_1m/on_target/npu
   APP_MODEL_STAMP := $(BUILD_DIR)/$(TESTNAME)/slm_model_name
-  APP_DEPS += $(APP_MODEL_STAMP) $(MODEL_VECTORS_H)
+  APP_DEPS += $(APP_MODEL_STAMP) $(MODEL_VECTORS_H) \
+              $(MODEL_DIR)/tinystories_1m/on_target/npu/slm_fwd_const.h
 endif
 
 EXTRA_M_OBJS = $(patsubst %, $(BUILD_DIR)/$(TESTNAME)/extra_%.o, \
@@ -368,7 +376,7 @@ $(BUILD_DIR)/common/$(STARTUP_FILE)_M.o : $(STARTUP_DIR)/$(STARTUP_FILE).c $(DEP
 
 # Extra M85 sources (APP_EXTRA_M_SRCS above): one object per source, compiled
 # with the same M85 options and linked into the M85 image only.
-$(EXTRA_M_OBJS) : $(BUILD_DIR)/$(TESTNAME)/extra_%.o : %.c $(DEPS_LIST)
+$(EXTRA_M_OBJS) : $(BUILD_DIR)/$(TESTNAME)/extra_%.o : %.c $(DEPS_LIST) $(APP_DEPS)
 	mkdir -p $(BUILD_DIR)/$(TESTNAME)
 	$(CC_TOOL) $(ARM_CC_OPTIONS) $(CPU_OPTS) $(APP_DEFINES) $< -o $@
 

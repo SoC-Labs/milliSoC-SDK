@@ -195,6 +195,28 @@ mismatches on encode and decode over the 13-string cross-check corpus.
 on-target regression comparison.  `models/diag_generate.py` is the interactive
 coherence check.
 
+### Phase 4 on-target pipeline (host-verified, 24 Dec)
+
+The on-target artefacts are generated, not committed — every file below is
+reproducible from the committed scripts (the large sources come from
+`python tools/fetch_tinystories.py`, SHA-256-verified against
+`models/tinystories_1m/PROVENANCE.txt`; the gitignore excludes them so clones
+stay small):
+
+| Artefact | Producer | Consumed by |
+| --- | --- | --- |
+| `tinystories_1m/bpe_tables.bin` (400,489 B) | `models/gen_tokenizer_tables.py` | M85 tokenizer tables, SD-hosted as `/models/TINYTOK.BIN` (`apps/bpe_check` PASSES 24/24 on hardware) |
+| `tinystories_1m/on_target/slm_weights.bin` (8,521,216 B) + `slm_manifest.json` | `models/extract_slm_weights.py` | the on-target DRAM map (`libs/common/slm/slm_dram_layout.h`); all 74 int8 regions dequantise within half a scale step |
+| `tinystories_1m/npu_subgraphs/*.tflite` | `models/build_npu_subgraphs.py` + Vela | shape acceptance only — Vela 5.2.0 / ethos-u85-128 accepts every distinct matmul (incl. lm_head 64→50257, SRAM feature-map arena 49.16 KiB, fits the 128 KiB shared SRAM) |
+
+`libs/common/slm/slm_dram_layout.h` is the **single source of truth** for where
+each region lives in the 512 MiB software-visible DDR4 window at
+`0x9000_0000` (the board carries a 4 GiB Micron MTA4ATF51264HZ-2G6; Vivado
+exposes `range 512M`).  Region sizes derive from the architecture constants,
+every region is 256-byte aligned, and `_Static_assert` guards overlap and the
+total budget (~8.2 MiB = 1.6 % of the window).  The extractor mirrors the header
+constant-for-constant and fails if its total disagrees with `SLM_DRAM_BUDGET`.
+
 ## Test vectors
 
 `vectors/<model>.h` holds the int8 inputs the runtime replays and the int8
